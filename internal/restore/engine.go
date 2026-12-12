@@ -1,6 +1,7 @@
 package restore
 
 import (
+	"encoding/json"
 	"regexp"
 	"sort"
 	"strings"
@@ -32,7 +33,7 @@ func NewEngine(s *session.Manager, prefix string) *Engine {
 	//
 	// Note: the "__" around placeholders may be treated as Markdown emphasis and dropped by some models/renderers.
 	// Therefore we allow an optional trailing "__", and also support a "no leading underscores" variant (e.g. VG_TEXT_xxx).
-	patternFull := escapedPrefix + `[A-Za-z0-9_]+_[a-f0-9]{12}(?:_\d+)?(?:__)?`
+	patternFull := escapedPrefix + session.PlaceholderBodyPattern
 
 	leadingUnderscores := countLeadingUnderscores(prefix)
 	leading := ""
@@ -46,9 +47,9 @@ func NewEngine(s *session.Manager, prefix string) *Engine {
 	if barePrefix != "" && barePrefix != prefix {
 		escapedBare := regexp.QuoteMeta(barePrefix)
 		// boundary: start or a non-underscore char, to avoid matching the "VG_" inside "__VG_".
-		patternBare := `(?:^|[^_])(` + escapedBare + `[A-Za-z0-9_]+_[a-f0-9]{12}(?:_\d+)?(?:__)?` + `)`
+		patternBare := `(?:^|[^_])(` + escapedBare + session.PlaceholderBodyPattern + `)`
 		reBare = regexp.MustCompile(patternBare)
-		reBareAtStart = regexp.MustCompile(`^` + escapedBare + `[A-Za-z0-9_]+_[a-f0-9]{12}(?:_\d+)?(?:__)?`)
+		reBareAtStart = regexp.MustCompile(`^` + escapedBare + session.PlaceholderBodyPattern)
 	}
 
 	return &Engine{
@@ -64,6 +65,16 @@ func NewEngine(s *session.Manager, prefix string) *Engine {
 
 // Restore replaces placeholders with original values
 func (e *Engine) Restore(input []byte) []byte {
+	return e.restore(input, false)
+}
+
+// RestoreJSONString escapes replacement values for insertion inside JSON string literals.
+// The input itself is already JSON, such as a fragment of a tool's arguments.
+func (e *Engine) RestoreJSONString(input []byte) []byte {
+	return e.restore(input, true)
+}
+
+func (e *Engine) restore(input []byte, escapeJSON bool) []byte {
 	if len(input) == 0 {
 		return input
 	}
@@ -130,7 +141,12 @@ func (e *Engine) Restore(input []byte) []byte {
 			continue
 		}
 		out = append(out, input[last:r.start]...)
-		out = append(out, []byte(r.orig)...)
+		if escapeJSON {
+			quoted, _ := json.Marshal(r.orig)
+			out = append(out, quoted[1:len(quoted)-1]...)
+		} else {
+			out = append(out, r.orig...)
+		}
 		last = r.end
 	}
 	out = append(out, input[last:]...)

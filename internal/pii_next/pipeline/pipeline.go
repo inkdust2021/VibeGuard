@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"regexp"
 	"sort"
 
 	"github.com/inkdust2021/vibeguard/internal/pii_next/recognizer"
@@ -17,14 +18,20 @@ type Pipeline struct {
 	// exclude is an exact-match allowlist: if a hit's value equals any entry, it will not be replaced.
 	// Note: regex/fuzzy matching is intentionally not supported to match existing vibeguard exclude semantics.
 	exclude map[string]struct{}
+	// placeholderRe matches placeholders already in the input; existing markers are kept during redaction.
+	placeholderRe *regexp.Regexp
 }
 
 func New(sess *session.Manager, prefix string, recs ...recognizer.Recognizer) *Pipeline {
-	return &Pipeline{
+	p := &Pipeline{
 		reg:    recognizer.NewRegistry(recs...),
 		sess:   sess,
 		prefix: prefix,
 	}
+	if prefix != "" {
+		p.placeholderRe = regexp.MustCompile(regexp.QuoteMeta(prefix) + session.PlaceholderBodyPattern)
+	}
+	return p
 }
 
 // SetExclude sets the exact-match skip list.
@@ -56,6 +63,11 @@ func (p *Pipeline) RedactWithMatches(input []byte) ([]byte, []redact.Match) {
 		return append([]byte(nil), input...), nil
 	}
 
+	var placeholders [][]int
+	if p.placeholderRe != nil {
+		placeholders = p.placeholderRe.FindAllIndex(input, -1)
+	}
+
 	cands := make([]recognizer.Match, 0, 16)
 	for _, span := range textsafe.RedactableSpans(input) {
 		segment := input[span.Start:span.End]
@@ -80,9 +92,22 @@ func (p *Pipeline) RedactWithMatches(input []byte) ([]byte, []redact.Match) {
 				}
 			}
 
-			m.Start = globalStart
-			m.End = globalEnd
-			cands = append(cands, m)
+			// Remove only the existing placeholders from the hit. Any newly matched
+			// text on either side still needs to be redacted.
+			m.Start, m.End = globalStart, globalEnd
+			i := sort.Search(len(placeholders), func(i int) bool { return placeholders[i][1] > m.Start })
+			for ; i < len(placeholders) && placeholders[i][0] < m.End; i++ {
+				start, end := placeholders[i][0], placeholders[i][1]
+				if m.Start < start {
+					before := m
+					before.End = start
+					cands = append(cands, before)
+				}
+				m.Start = end
+			}
+			if m.Start < m.End {
+				cands = append(cands, m)
+			}
 		}
 	}
 	if len(cands) == 0 {
