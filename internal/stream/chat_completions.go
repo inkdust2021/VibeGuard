@@ -1,9 +1,6 @@
 package stream
 
-import (
-	"bytes"
-	"encoding/json"
-)
+import "encoding/json"
 
 // Chat Completions streaming support.
 //
@@ -52,21 +49,6 @@ func (r *SSERestoringReader) restoreChatFragment(ch chatChannel, fragment string
 	return out
 }
 
-// decodeJSONObject decodes with UseNumber so integers (created, token counts) round-trip exactly.
-func decodeJSONObject(data []byte) (map[string]any, bool) {
-	dataTrim := bytes.TrimSpace(data)
-	if len(dataTrim) == 0 || dataTrim[0] != '{' {
-		return nil, false
-	}
-	dec := json.NewDecoder(bytes.NewReader(dataTrim))
-	dec.UseNumber()
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil {
-		return nil, false
-	}
-	return obj, true
-}
-
 func intField(v any, fallback int) int {
 	switch n := v.(type) {
 	case json.Number:
@@ -80,11 +62,7 @@ func intField(v any, fallback int) int {
 }
 
 // handleChatChunk processes a Chat Completions chunk. It returns false when the event is not one.
-func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
-	obj, ok := decodeJSONObject(parsed.data)
-	if !ok {
-		return false
-	}
+func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent, obj map[string]any) bool {
 	choices, ok := obj["choices"].([]any)
 	if !ok {
 		return false
@@ -104,7 +82,7 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
 	}
 
 	// Never interleave with the generic one-event-delay delta path.
-	r.flushPendingDelta(true)
+	r.flushPendingDelta(r.pendingTextDelta())
 
 	if r.chat == nil {
 		r.chat = &chatStreamState{restorers: map[chatChannel]*textStreamRestorer{}}
@@ -159,14 +137,7 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
 		}
 	}
 
-	ev := &pendingDeltaEvent{
-		lineSep:  parsed.lineSep,
-		eventSep: parsed.eventSep,
-		before:   parsed.before,
-		after:    parsed.after,
-		obj:      obj,
-	}
-	r.outBuf.Write(ev.emit(""))
+	r.outBuf.Write(parsed.withObject(obj).emit(""))
 	return true
 }
 

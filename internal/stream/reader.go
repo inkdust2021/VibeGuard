@@ -28,6 +28,8 @@ type SSERestoringReader struct {
 	textRestorer *textStreamRestorer
 	// chat holds per-channel restorers for Chat Completions streams (see chat_completions.go).
 	chat *chatStreamState
+
+	toolArguments map[toolArgumentChannel]*textStreamRestorer
 }
 
 // NewSSERestoringReader creates a new SSE restoring reader
@@ -97,6 +99,7 @@ type pendingDeltaEvent struct {
 	before   [][]byte // non-data lines before the first data line
 	after    [][]byte // non-data lines after data lines
 	deltaLoc deltaTextLocation
+	restorer *textStreamRestorer
 	obj      map[string]any
 }
 
@@ -338,8 +341,8 @@ func (r *SSERestoringReader) flushPendingDelta(final bool) {
 		return
 	}
 	extra := ""
-	if final && r.textRestorer != nil {
-		extra = r.textRestorer.Flush()
+	if final && r.pendingDelta.restorer != nil {
+		extra = r.pendingDelta.restorer.Flush()
 	}
 	r.outBuf.Write(r.pendingDelta.emit(extra))
 	r.pendingDelta = nil
@@ -358,57 +361,53 @@ func (r *SSERestoringReader) handleEvent(event []byte) {
 		return
 	}
 
-	// Terminal events like [DONE] / done / completed: flush pendingDelta (with tail) first, then emit the terminal event.
-	if parsed.isTerminal {
-		r.flushPendingDelta(true)
+	obj, _ := decodeJSONObject(parsed.data)
+	eventType, _ := obj["type"].(string)
+	if eventType == "" {
+		eventType = parsed.eventName
+	}
+	if obj != nil && r.handleToolArgumentEvent(parsed, obj, eventType) {
+		return
+	}
+
+	// An item-level "done" can arrive between argument deltas for another item.
+	streamEnd := bytes.Equal(bytes.TrimSpace(parsed.data), []byte("[DONE]")) ||
+		eventType == "message_stop" || eventType == "response.completed" ||
+		eventType == "response.incomplete" || eventType == "response.failed"
+	if parsed.isTerminal || streamEnd {
+		r.flushPendingDelta(streamEnd || r.pendingTextDelta())
 		r.flushChatAll()
 		r.outBuf.Write(r.restorer.Restore(event))
 		return
 	}
 
-	// Chat Completions chunks ({"choices":[{"delta":...}]}) carry no "delta" type; handle them per channel.
-	if r.handleChatChunk(parsed) {
+	// Chat Completions chunks carry no "delta" type and are handled per channel.
+	if obj != nil && r.handleChatChunk(parsed, obj) {
 		return
 	}
 
-	// Try parsing data as JSON to check whether this is a delta event.
-	obj, loc, isDelta := parseDeltaJSON(parsed)
+	loc, isDelta := findTextDelta(parsed, obj)
 	if !isDelta {
-		// Non-delta: if JSON type indicates done/completed, treat it as terminal and flush tail.
-		if terminalByJSONType(parsed) {
-			r.flushPendingDelta(true)
-		} else {
-			r.flushPendingDelta(false)
-		}
+		r.flushPendingDelta(r.pendingTextDelta() && terminalByJSONType(obj))
 		r.outBuf.Write(r.restorer.Restore(event))
 		return
 	}
+	r.stageDelta(parsed, obj, loc, r.textRestorer)
+}
 
-	// Delta event: emit the previous pendingDelta first, then store current delta (one-event delay for tail flush on EOF).
+func (r *SSERestoringReader) pendingTextDelta() bool {
+	return r.pendingDelta != nil && r.pendingDelta.restorer == r.textRestorer
+}
+
+func (r *SSERestoringReader) stageDelta(parsed parsedEvent, obj map[string]any, loc deltaTextLocation, state *textStreamRestorer) {
 	r.flushPendingDelta(false)
+	text, _ := getDeltaText(obj, loc)
+	setDeltaText(obj, loc, state.Feed(text))
 
-	deltaStr, ok := getDeltaText(obj, loc)
-	if !ok {
-		// parseDeltaJSON should guarantee a valid loc; if not, fall back to byte-level restore to avoid breaking downstream protocol.
-		r.outBuf.Write(r.restorer.Restore(event))
-		return
-	}
-	emitted := ""
-	if r.textRestorer != nil {
-		emitted = r.textRestorer.Feed(deltaStr)
-	} else {
-		emitted = string(r.restorer.Restore([]byte(deltaStr)))
-	}
-	setDeltaText(obj, loc, emitted)
-
-	r.pendingDelta = &pendingDeltaEvent{
-		lineSep:  parsed.lineSep,
-		eventSep: parsed.eventSep,
-		before:   parsed.before,
-		after:    parsed.after,
-		deltaLoc: loc,
-		obj:      obj,
-	}
+	event := parsed.withObject(obj)
+	event.deltaLoc = loc
+	event.restorer = state
+	r.pendingDelta = event
 }
 
 type parsedEvent struct {
@@ -419,6 +418,14 @@ type parsedEvent struct {
 	eventName  string
 	data       []byte
 	isTerminal bool
+}
+
+func (p parsedEvent) withObject(obj map[string]any) *pendingDeltaEvent {
+	return &pendingDeltaEvent{
+		lineSep: p.lineSep, eventSep: p.eventSep,
+		before: p.before, after: p.after,
+		obj: obj,
+	}
 }
 
 func parseSSEEvent(event []byte) (parsedEvent, bool) {
@@ -467,10 +474,11 @@ func parseSSEEvent(event []byte) (parsedEvent, bool) {
 			continue
 		}
 
+		// A pending delta can outlive the input buffer holding this event.
 		if !seenData {
-			p.before = append(p.before, ln)
+			p.before = append(p.before, bytes.Clone(ln))
 		} else {
-			p.after = append(p.after, ln)
+			p.after = append(p.after, bytes.Clone(ln))
 		}
 	}
 
@@ -547,56 +555,40 @@ func appendDeltaText(obj map[string]any, loc deltaTextLocation, extra string) bo
 	return setDeltaText(obj, loc, cur+extra)
 }
 
-func parseDeltaJSON(p parsedEvent) (obj map[string]any, loc deltaTextLocation, ok bool) {
-	dataTrim := bytes.TrimSpace(p.data)
+// decodeJSONObject decodes with UseNumber so integers (created, token counts) round-trip exactly.
+func decodeJSONObject(data []byte) (map[string]any, bool) {
+	dataTrim := bytes.TrimSpace(data)
 	if len(dataTrim) == 0 || dataTrim[0] != '{' {
-		return nil, deltaTextLocation{}, false
+		return nil, false
 	}
-
-	if err := json.Unmarshal(dataTrim, &obj); err != nil {
-		return nil, deltaTextLocation{}, false
+	dec := json.NewDecoder(bytes.NewReader(dataTrim))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || dec.InputOffset() != int64(len(dataTrim)) {
+		return nil, false
 	}
-
-	// Delta detection: prefer SSE event name, then fall back to JSON type.
-	nameLower := strings.ToLower(p.eventName)
-	typLower := ""
-	if typ, ok := obj["type"].(string); ok {
-		typLower = strings.ToLower(typ)
-	}
-	isDeltaEvent := strings.Contains(nameLower, "delta") || strings.Contains(typLower, "delta")
-	if !isDeltaEvent {
-		return nil, deltaTextLocation{}, false
-	}
-
-	// OpenAI-compatible implementations: {"delta":"..."}
-	if _, ok := obj["delta"].(string); ok {
-		return obj, deltaTextLocation{root: "delta"}, true
-	}
-	// Anthropic：{"delta":{"text":"...","type":"text_delta"}}
-	if m, ok := obj["delta"].(map[string]any); ok {
-		if _, ok := m["text"].(string); ok {
-			return obj, deltaTextLocation{root: "delta", nested: "text"}, true
-		}
-	}
-
-	// Unrecognized: do not write delta maps back as strings, or the protocol structure would be corrupted.
-	return nil, deltaTextLocation{}, false
+	return obj, true
 }
 
-func terminalByJSONType(p parsedEvent) bool {
-	dataTrim := bytes.TrimSpace(p.data)
-	if len(dataTrim) == 0 || dataTrim[0] != '{' {
-		return false
+func findTextDelta(p parsedEvent, obj map[string]any) (deltaTextLocation, bool) {
+	typ, _ := obj["type"].(string)
+	if !strings.Contains(strings.ToLower(p.eventName), "delta") && !strings.Contains(strings.ToLower(typ), "delta") {
+		return deltaTextLocation{}, false
 	}
 
-	var obj map[string]any
-	if err := json.Unmarshal(dataTrim, &obj); err != nil {
-		return false
+	if _, ok := obj["delta"].(string); ok {
+		return deltaTextLocation{root: "delta"}, true
 	}
-	typ, ok := obj["type"].(string)
-	if !ok || typ == "" {
-		return false
+	if m, ok := obj["delta"].(map[string]any); ok {
+		if _, ok := m["text"].(string); ok {
+			return deltaTextLocation{root: "delta", nested: "text"}, true
+		}
 	}
-	tl := strings.ToLower(typ)
-	return strings.Contains(tl, "done") || strings.Contains(tl, "completed") || strings.Contains(tl, "complete")
+	return deltaTextLocation{}, false
+}
+
+func terminalByJSONType(obj map[string]any) bool {
+	typ, _ := obj["type"].(string)
+	l := strings.ToLower(typ)
+	return strings.Contains(l, "done") || strings.Contains(l, "completed") || strings.Contains(l, "complete")
 }
