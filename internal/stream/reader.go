@@ -203,19 +203,22 @@ func safeEmitCut(data []byte, eng *restore.Engine) int {
 
 	// A complete token owns its trailing "__". Only look for a partial
 	// prefix in the bytes after that token.
-	const maxTail = 512
+	const defaultMaxTail = 512
 	tailStart := 0
 	if start >= 0 {
+		// Custom categories can make registered tokens larger than the normal tail.
+		tailLen := len(data) - start
+		withinLimit := tailLen <= defaultMaxTail || tailLen <= eng.MaxPlaceholderLen()
 		end, ok := eng.MatchAt(data, start)
 		if ok {
 			remainder := data[end:]
 			hasSuffix := bytes.HasSuffix(data[start:end], []byte("__"))
-			if !hasSuffix && len(data)-start <= maxTail && len(remainder) <= 2 && len(bytes.Trim(remainder, "_")) == 0 {
+			if !hasSuffix && withinLimit && len(remainder) <= 2 && len(bytes.Trim(remainder, "_")) == 0 {
 				// The engine accepts a missing suffix, but the next chunk may complete it.
 				return start
 			}
 			tailStart = end
-		} else if len(data)-start <= maxTail {
+		} else if withinLimit {
 			return start
 		}
 	}

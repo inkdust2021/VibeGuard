@@ -163,6 +163,11 @@ func (e *Engine) Prefix() string {
 	return e.prefix
 }
 
+// MaxPlaceholderLen returns the session's upper bound for registered placeholders.
+func (e *Engine) MaxPlaceholderLen() int {
+	return e.session.MaxPlaceholderLen()
+}
+
 // MatchAt checks whether input[start:] begins with a "complete placeholder"; if so, it returns the end position.
 // This is used for streaming boundary detection to avoid emitting an incomplete prefix fragment that can no longer be restored.
 func (e *Engine) MatchAt(input []byte, start int) (end int, ok bool) {

@@ -33,7 +33,7 @@ type chatStreamState struct {
 	eventSep  []byte
 }
 
-var chatTextFields = []string{"content", "reasoning_content", "reasoning"}
+var chatTextFields = []string{"content", "reasoning_content", "reasoning", "refusal"}
 
 func (r *SSERestoringReader) restoreChatFragment(ch chatChannel, fragment string, finished bool) string {
 	t, ok := r.chat.restorers[ch]

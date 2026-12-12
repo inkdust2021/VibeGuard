@@ -21,6 +21,7 @@ type Manager struct {
 	mu                 sync.RWMutex
 	ttl                time.Duration
 	maxSize            int
+	maxPlaceholderLen  int
 	created            map[string]time.Time // placeholder -> creation time
 	stopChan           chan struct{}
 	wal                *WAL
@@ -90,6 +91,7 @@ func (m *Manager) register(placeholder, original string, createdAt time.Time, ap
 	m.forward[placeholder] = original
 	m.reverse[original] = placeholder
 	m.created[placeholder] = createdAt
+	m.maxPlaceholderLen = max(m.maxPlaceholderLen, len(placeholder))
 	wal := m.wal
 
 	if appendToWAL && wal != nil {
@@ -197,6 +199,13 @@ func (m *Manager) Size() int {
 	return len(m.forward)
 }
 
+// MaxPlaceholderLen returns an upper bound on the byte length of a registered placeholder.
+func (m *Manager) MaxPlaceholderLen() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.maxPlaceholderLen
+}
+
 // Clear removes all mappings
 func (m *Manager) Clear() {
 	m.mu.Lock()
@@ -204,6 +213,7 @@ func (m *Manager) Clear() {
 	m.forward = make(map[string]string)
 	m.reverse = make(map[string]string)
 	m.created = make(map[string]time.Time)
+	m.maxPlaceholderLen = 0
 	wal := m.wal
 
 	if wal != nil {
