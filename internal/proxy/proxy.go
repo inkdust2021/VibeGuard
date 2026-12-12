@@ -76,6 +76,7 @@ type Server struct {
 type auditCtx struct {
 	id       int64
 	redacted bool
+	runtime  runtimeConfig
 }
 
 type readWriteCloserAdapter struct {
@@ -214,8 +215,7 @@ func (s *Server) runtimeSnapshot() runtimeConfig {
 	return v.(runtimeConfig)
 }
 
-func (s *Server) shouldIntercept(host string) bool {
-	rt := s.runtimeSnapshot()
+func (rt runtimeConfig) shouldIntercept(host string) bool {
 	if rt.interceptMode == "global" {
 		return true
 	}
@@ -444,7 +444,7 @@ func (s *Server) setupHandlers() {
 		if req != nil {
 			method = req.Method
 			contentType = req.Header.Get("Content-Type")
-			contentEncoding = strings.TrimSpace(req.Header.Get("Content-Encoding"))
+			contentEncoding = strings.TrimSpace(strings.Join(req.Header.Values("Content-Encoding"), ","))
 		}
 		auditEv := admin.AuditEvent{
 			Host:            host,
@@ -461,11 +461,12 @@ func (s *Server) setupHandlers() {
 				ctx.UserData = auditCtx{
 					id:       saved.ID,
 					redacted: auditEv.RedactedCount > 0,
+					runtime:  rt,
 				}
 			}
 			return saved
 		}
-		if !s.shouldIntercept(host) {
+		if !rt.shouldIntercept(host) {
 			auditEv.Attempted = false
 			auditEv.Note = "pass_through"
 			recordAudit()
@@ -517,8 +518,7 @@ func (s *Server) setupHandlers() {
 		// Handle request body redaction
 		if req.Body != nil && req.Body != http.NoBody && isTextContent(contentType) {
 			auditEv.Attempted = true
-			contentEncodingHeader := req.Header.Get("Content-Encoding")
-			if !isSupportedContentEncodingHeader(contentEncodingHeader) {
+			if !isSupportedContentEncodingHeader(contentEncoding) {
 				// Unknown/unsupported encoding: skip redaction to avoid corrupting binary bodies by false matches.
 				auditEv.Attempted = false
 				auditEv.Note = "encoded"
@@ -572,8 +572,8 @@ func (s *Server) setupHandlers() {
 
 			body := rawBody
 			// If the request body is encoded, decode it before redaction and forward it unencoded (remove Content-Encoding).
-			if strings.TrimSpace(contentEncodingHeader) != "" {
-				decoded, derr := decompressBytes(rawBody, contentEncodingHeader, maxTextBodyBytes)
+			if contentEncoding != "" {
+				decoded, derr := decompressBytes(rawBody, contentEncoding, maxTextBodyBytes)
 				if derr != nil {
 					// Decode failed: forward the original encoded body to avoid breaking the request.
 					req.Body = io.NopCloser(bytes.NewReader(rawBody))
@@ -588,7 +588,6 @@ func (s *Server) setupHandlers() {
 					return req, nil
 				}
 				body = decoded
-				req.Header.Del("Content-Encoding")
 			}
 
 			// Extra defense: do not redact non-UTF-8 text to avoid corrupting binary/garbled bodies.
@@ -603,12 +602,14 @@ func (s *Server) setupHandlers() {
 				recordAudit()
 				return req, nil
 			}
+			req.Header.Del("Content-Encoding")
 
 			var (
 				redacted []byte
 				matches  []redact.Match
 			)
-			if strings.Contains(contentType, "application/json") {
+			jsonBody := isJSONContentType(contentType)
+			if jsonBody {
 				if out, ms, changed, jerr := promptredact.RedactJSONBody(rt.redactEng, body); jerr == nil && changed {
 					redacted = out
 					matches = ms
@@ -635,7 +636,7 @@ func (s *Server) setupHandlers() {
 				usedRedacted = true
 			}
 			// Compatibility fallback: if whole-text redaction broke valid JSON, revert to the original body to avoid upstream parse failures.
-			if usedRedacted && strings.Contains(contentType, "application/json") && json.Valid(body) && !json.Valid(outBody) {
+			if usedRedacted && jsonBody && json.Valid(body) && !json.Valid(outBody) {
 				outBody = body
 				usedRedacted = false
 				auditEv.Note = "invalid_json"
@@ -665,7 +666,7 @@ func (s *Server) setupHandlers() {
 				dbg.UpsertRequest(savedAudit.ID, admin.DebugRequestCapture{
 					Time: savedAudit.Time,
 					Host: host, Method: method, Path: safeRequestPath(req), URL: dbgReqURL,
-					ContentType: contentType, ContentEncoding: contentEncodingHeader,
+					ContentType: contentType, ContentEncoding: contentEncoding,
 					HeadersOriginal: dbgReqHdrOrig, HeadersForwarded: hdrFwd,
 					BodyOriginalText: origText, BodyOriginalBytes: origBytes, BodyOriginalTrunc: origTrunc,
 					BodyForwardedText: fwdText, BodyForwardedBytes: fwdBytes, BodyForwardedTrunc: fwdTrunc,
@@ -705,10 +706,6 @@ func (s *Server) setupHandlers() {
 
 		rt := s.runtimeSnapshot()
 		host := requestHost(ctx.Req)
-		if !s.shouldIntercept(host) {
-			return resp // Pass through
-		}
-
 		contentType := resp.Header.Get("Content-Type")
 		var (
 			auditID         int64
@@ -718,9 +715,15 @@ func (s *Server) setupHandlers() {
 			if v, ok := ctx.UserData.(auditCtx); ok {
 				auditID = v.id
 				requestRedacted = v.redacted
+				// Reloads between request and response must not change the
+				// intercept policy or placeholder prefix for this exchange.
+				rt = v.runtime
 			} else if v, ok := ctx.UserData.(int64); ok {
 				auditID = v
 			}
+		}
+		if !rt.shouldIntercept(host) {
+			return resp
 		}
 
 		dbg := s.admin.Debug()
@@ -768,28 +771,37 @@ func (s *Server) setupHandlers() {
 			return resp
 		}
 
+		if resp.Body == nil || resp.Body == http.NoBody || ctx.Req.Method == http.MethodHead {
+			return resp
+		}
+
 		// Check for compression (defensive)
-		contentEncoding := resp.Header.Get("Content-Encoding")
-		decompressed := false
+		contentEncoding := strings.Join(resp.Header.Values("Content-Encoding"), ",")
 		if contentEncoding != "" {
-			if decoded, ok := decompressBody(resp.Body, contentEncoding); ok {
-				resp.Body = decoded
-				resp.Header.Del("Content-Encoding")
-				decompressed = true
+			decoded, ok := decompressBody(resp.Body, contentEncoding)
+			resp.Body = decoded
+			if !ok {
+				return resp
 			}
+			resp.Header.Del("Content-Encoding")
 		}
 
 		// Handle SSE streaming
-		isSSE := strings.Contains(contentType, "text/event-stream")
-		if !isSSE && requestRedacted && strings.TrimSpace(contentType) == "" && (contentEncoding == "" || decompressed) && resp.Body != nil {
+		mediaType, params, _ := mime.ParseMediaType(contentType)
+		isSSE := mediaType == "text/event-stream"
+		if isSSE && !strings.HasPrefix(contentType, mediaType) {
+			// goproxy uses a case-sensitive check when selecting its flush writer.
+			resp.Header.Set("Content-Type", mime.FormatMediaType(mediaType, params))
+		}
+		if !isSSE && requestRedacted && strings.TrimSpace(contentType) == "" && resp.Body != nil {
 			// Some upstreams omit Content-Type even when the body is SSE; then placeholders cannot be restored across delta events.
 			// Do a lightweight sniff without leaking content: peek a small prefix and do not change downstream-consumed bytes.
 			origBody := resp.Body
 			br := bufio.NewReaderSize(origBody, 4096)
-			peek, _ := br.Peek(256)
 			resp.Body = &readerWithClose{r: br, c: origBody}
-			if looksLikeSSEPrefix(peek) {
+			if sniffSSE(br) {
 				isSSE = true
+				resp.Header.Set("Content-Type", "text/event-stream")
 				if auditID > 0 {
 					s.admin.UpdateAudit(auditID, func(ev *admin.AuditEvent) {
 						if strings.TrimSpace(ev.ResponseContentType) == "" {
@@ -844,17 +856,20 @@ func (s *Server) setupHandlers() {
 
 		// Handle JSON response
 		if isJSONContentType(contentType) {
-			if resp.ContentLength > int64(maxTextBodyBytes) {
+			var recordSeparator byte
+			switch {
+			case strings.Contains(mediaType, "json-seq"):
+				recordSeparator = 0x1e
+			case strings.Contains(mediaType, "ndjson"):
+				recordSeparator = '\n'
+			}
+			if recordSeparator == 0 && resp.ContentLength > int64(maxTextBodyBytes) {
 				slog.Debug("Skip restore (response too large)", "host", host, "content_length", resp.ContentLength)
 				return resp
 			}
 
-			// Streaming JSON (common in some compatible gateways/proxies): Content-Length may be -1.
-			// If we ReadAll here before restoring, downstream sees no output for a long time (CLI appears "stuck").
-			// Decode one JSON document at a time with a bounded buffer.
-			lowerType := strings.ToLower(contentType)
-			recordSeparated := strings.Contains(lowerType, "json-seq")
-			if resp.ContentLength < 0 || recordSeparated || strings.Contains(lowerType, "ndjson") {
+			// Decode streamed JSON one document at a time with a bounded buffer.
+			if resp.ContentLength < 0 || recordSeparator != 0 {
 				if auditID > 0 {
 					s.admin.UpdateAudit(auditID, func(ev *admin.AuditEvent) { ev.RestoreApplied = true })
 				}
@@ -863,7 +878,7 @@ func (s *Server) setupHandlers() {
 					up := newCaptureBuffer(dbgMaxBody)
 					down := newCaptureBuffer(dbgMaxBody)
 					upstream := &captureReadCloser{rc: resp.Body, w: up}
-					restoring := stream.NewJSONRestoringReader(upstream, rt.restoreEng, maxTextBodyBytes, recordSeparated)
+					restoring := stream.NewJSONRestoringReader(upstream, rt.restoreEng, maxTextBodyBytes, recordSeparator)
 					downstream := &captureReadCloser{
 						rc: restoring,
 						w:  down,
@@ -888,7 +903,7 @@ func (s *Server) setupHandlers() {
 					}
 					resp.Body = downstream
 				} else {
-					resp.Body = stream.NewJSONRestoringReader(resp.Body, rt.restoreEng, maxTextBodyBytes, recordSeparated)
+					resp.Body = stream.NewJSONRestoringReader(resp.Body, rt.restoreEng, maxTextBodyBytes, recordSeparator)
 				}
 				resp.ContentLength = -1
 				resp.Header.Del("Content-Length")
@@ -1006,7 +1021,7 @@ func (s *Server) setupHandlers() {
 
 		// Fallback: some upstreams omit Content-Type even for text responses.
 		// If the request had redactions, try restoring the response body anyway (only if it's not still encoded).
-		if requestRedacted && (contentEncoding == "" || decompressed) {
+		if requestRedacted {
 			if auditID > 0 {
 				s.admin.UpdateAudit(auditID, func(ev *admin.AuditEvent) { ev.RestoreApplied = true })
 			}
@@ -1054,7 +1069,7 @@ func (s *Server) setupHandlers() {
 	// - intercept_mode=global: enable MITM for all hosts
 	// - intercept_mode=targets: enable MITM only for hosts in targets
 	s.proxy.OnRequest().HandleConnect(goproxy.FuncHttpsHandler(func(host string, ctx *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
-		if !s.shouldIntercept(host) {
+		if !s.runtimeSnapshot().shouldIntercept(host) {
 			slog.Debug("HTTPS tunnel pass-through", "host", host)
 			return goproxy.OkConnect, host
 		}
@@ -1076,17 +1091,10 @@ func (s *Server) setupHandlers() {
 
 // isTextContent checks if content type is text-like
 func isTextContent(contentType string) bool {
-	textTypes := []string{
-		"application/json",
-		"text/",
-		"application/x-www-form-urlencoded",
-	}
-	for _, t := range textTypes {
-		if strings.Contains(contentType, t) {
-			return true
-		}
-	}
-	return false
+	mt, _, _ := mime.ParseMediaType(contentType)
+	return isJSONContentType(contentType) ||
+		isTextMediaType(contentType) ||
+		mt == "application/x-www-form-urlencoded"
 }
 
 func isJSONContentType(contentType string) bool {
@@ -1136,18 +1144,29 @@ func normalizeInterceptMode(mode string) string {
 	}
 }
 
-func looksLikeSSEPrefix(prefix []byte) bool {
-	// SSE (Server-Sent Events) usually starts with fields like "data:" / "event:".
-	// Some upstreams/gateways may omit Content-Type, so we do a lightweight sniff via body prefix.
-	b := bytes.TrimLeft(bytes.TrimPrefix(prefix, []byte("\ufeff")), "\r\n\t ")
-	if len(b) == 0 {
-		return false
+func sniffSSE(reader *bufio.Reader) bool {
+	bom := []byte("\ufeff")
+	fields := []string{"data:", "event:", "id:", "retry:", ":"}
+	// A gateway may flush a short first event and wait for the next chunk.
+	// Stop peeking as soon as the field prefix is known.
+	for n := 1; n <= 256; n++ {
+		prefix, err := reader.Peek(n)
+		if len(prefix) < len(bom) && bytes.HasPrefix(bom, prefix) && err == nil {
+			continue
+		}
+		line := bytes.TrimLeft(bytes.TrimPrefix(prefix, bom), "\r\n\t ")
+		partial := false
+		for _, field := range fields {
+			if bytes.HasPrefix(line, []byte(field)) {
+				return true
+			}
+			partial = partial || bytes.HasPrefix([]byte(field), line)
+		}
+		if err != nil || !partial {
+			return false
+		}
 	}
-	return bytes.HasPrefix(b, []byte("data:")) ||
-		bytes.HasPrefix(b, []byte("event:")) ||
-		bytes.HasPrefix(b, []byte("id:")) ||
-		bytes.HasPrefix(b, []byte("retry:")) ||
-		bytes.HasPrefix(b, []byte(":"))
+	return false
 }
 
 func (s *Server) applyConfig(c config.Config) {
@@ -1364,52 +1383,89 @@ func (s *Server) ReloadFromConfig() {
 	)
 }
 
-// decompressBody decompresses response body based on Content-Encoding
+// decompressBody decodes the response in reverse Content-Encoding order.
+// If decoder initialization fails, it returns the original wire bytes.
 func decompressBody(body io.ReadCloser, encoding string) (io.ReadCloser, bool) {
 	encodings := parseContentEncodings(encoding)
-	if len(encodings) == 0 {
+	if len(encodings) == 0 || !isSupportedContentEncodingHeader(encoding) {
 		return body, false
 	}
 
-	r := io.Reader(body)
+	source := newDecoderProbe(body)
+	var r io.Reader = source
 	closers := []io.Closer{body}
 
-	// Decode in reverse order.
 	for i := len(encodings) - 1; i >= 0; i-- {
-		enc := encodings[i]
-		switch enc {
-		case "", "identity":
-			continue
+		switch encodings[i] {
 		case "gzip":
 			gr, err := gzip.NewReader(r)
 			if err != nil {
-				return body, false
+				_ = multiCloser(closers[1:]).Close()
+				return &readerWithClose{r: source.finish(true), c: body}, false
 			}
 			r = gr
 			closers = append(closers, gr)
 		case "br", "brotli":
 			r = brotli.NewReader(r)
 		case "deflate":
-			zr, err := zlib.NewReader(r)
+			probe := newDecoderProbe(r)
+			zr, err := zlib.NewReader(probe)
 			if err == nil {
+				probe.finish(false)
 				r = zr
 				closers = append(closers, zr)
 			} else {
-				fr := flate.NewReader(r)
+				fr := flate.NewReader(probe.finish(true))
 				r = fr
 				closers = append(closers, fr)
 			}
 		case "zstd":
 			r = zstd.NewReader(r)
-		default:
-			return body, false
 		}
 	}
 
-	return &readerWithClose{
-		r: r,
-		c: multiCloser(closers),
-	}, true
+	source.finish(false)
+	return &readerWithClose{r: r, c: multiCloser(closers)}, true
+}
+
+// decoderProbe buffers only reads made during decoder initialization. A
+// rejected header can replay that prefix before reading the rest of the body.
+type decoderProbe struct {
+	input  io.Reader
+	prefix *bytes.Buffer
+	err    error
+}
+
+func newDecoderProbe(input io.Reader) *decoderProbe {
+	return &decoderProbe{input: input, prefix: new(bytes.Buffer)}
+}
+
+func (p *decoderProbe) Read(b []byte) (int, error) {
+	if p.err != nil {
+		return 0, p.err
+	}
+	if p.prefix != nil {
+		remaining := maxTextBodyBytes - p.prefix.Len()
+		if remaining == 0 {
+			return 0, io.ErrShortBuffer
+		}
+		b = b[:min(len(b), remaining)]
+	}
+	n, err := p.input.Read(b)
+	p.err = err
+	if p.prefix != nil {
+		p.prefix.Write(b[:n])
+	}
+	return n, err
+}
+
+func (p *decoderProbe) finish(replay bool) io.Reader {
+	prefix := p.prefix
+	p.prefix = nil
+	if replay {
+		return io.MultiReader(prefix, p)
+	}
+	return p
 }
 
 func decompressBytes(raw []byte, encoding string, limit int) ([]byte, error) {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/inkdust2021/vibeguard/internal/redact"
@@ -162,4 +163,64 @@ func (p pipeReadWriteCloser) Close() error {
 		return nil
 	}
 	return p.closer.Close()
+}
+
+func TestTransformConnRestoresFragmentedJSONWithoutChangingControlOrBinary(t *testing.T) {
+	const placeholder = "__VG_PATH_02468ace1234__"
+	const original = `path "quoted" \ value`
+	sess := session.NewManager(time.Minute, 16)
+	t.Cleanup(sess.Close)
+	sess.Register(placeholder, original)
+
+	payload := `{"type":"response.output_text.delta","delta":"` + placeholder + `"}`
+	index := strings.Index(payload, placeholder) + 7
+	var wire []byte
+	for _, part := range []struct {
+		fin     bool
+		opcode  byte
+		payload string
+	}{
+		{false, wsOpcodeText, payload[:index]},
+		{true, wsOpcodePing, "keepalive"},
+		{true, wsOpcodeContinuation, payload[index:]},
+		{true, wsOpcodeBinary, placeholder},
+	} {
+		frame, err := buildFrame(part.fin, part.opcode, false, []byte(part.payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire = append(wire, frame...)
+	}
+	conn := NewTransformConn(pipeReadWriteCloser{
+		Reader: iotest.OneByteReader(bytes.NewReader(wire)), Writer: io.Discard,
+	}, nil, restore.NewEngine(sess, "__VG_"))
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []byte{wsOpcodePing, wsOpcodeText, wsOpcodeBinary} {
+		frame, ok, err := parseFrame(got)
+		if err != nil || !ok || frame.opcode != want {
+			t.Fatalf("frame opcode = %d, want %d, complete = %t, error = %v", frame.opcode, want, ok, err)
+		}
+		got = got[frame.totalLen:]
+		switch want {
+		case wsOpcodePing:
+			if string(frame.payload) != "keepalive" {
+				t.Fatal("ping payload changed")
+			}
+		case wsOpcodeText:
+			var event struct{ Delta string }
+			if err := json.Unmarshal(frame.payload, &event); err != nil || event.Delta != original {
+				t.Fatalf("invalid restored JSON: %q, error = %v", frame.payload, err)
+			}
+		case wsOpcodeBinary:
+			if string(frame.payload) != placeholder {
+				t.Fatal("binary payload changed")
+			}
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("%d unexpected trailing bytes", len(got))
+	}
 }

@@ -31,7 +31,7 @@ func TestJSONRestoringReaderRestoresToolResponses(t *testing.T) {
 					continue
 				}
 				source := io.NopCloser(iotest.OneByteReader(strings.NewReader(input)))
-				out, err := io.ReadAll(NewJSONRestoringReader(source, engine, 1<<20, false))
+				out, err := io.ReadAll(NewJSONRestoringReader(source, engine, 1<<20, 0))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -96,12 +96,12 @@ func TestJSONRestoringReaderPreservesDocumentSeparatorsAndBound(t *testing.T) {
 	for _, separator := range []string{"\r\n", "\x1e"} {
 		t.Run(quoteTestJSON(t, separator), func(t *testing.T) {
 			engine := chatEngine(t)
-			recordSeparated := separator == "\x1e"
+			recordSeparator := separator[len(separator)-1]
 			doc := `{"text":"` + testPlaceholder + `"}`
 			large := `{"oversized":"` + strings.Repeat("x", 300) + `","text":"` + testPlaceholder + `"}`
 			input := separator + doc + separator + doc + separator + large + "\n"
 			source := io.NopCloser(bytes.NewBufferString(input))
-			out, err := io.ReadAll(NewJSONRestoringReader(source, engine, 128, recordSeparated))
+			out, err := io.ReadAll(NewJSONRestoringReader(source, engine, 128, recordSeparator))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -129,7 +129,7 @@ func TestJSONRestoringReaderPreservesTransportError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := &finalReadError{Reader: strings.NewReader(tc.input)}
-			reader := NewJSONRestoringReader(io.NopCloser(upstream), chatEngine(t), tc.limit, false)
+			reader := NewJSONRestoringReader(io.NopCloser(upstream), chatEngine(t), tc.limit, 0)
 			out, err := io.ReadAll(reader)
 			if string(out) != tc.want || err != errInterruptedResponse {
 				t.Fatalf("read = %q, %v; want %q, %v", out, err, tc.want, errInterruptedResponse)
@@ -162,5 +162,32 @@ func TestJSONToolInputCanUseProtocolTypeNamesAsData(t *testing.T) {
 				t.Fatalf("body = %s, expected the same values as %s", got, want)
 			}
 		})
+	}
+}
+
+func TestFramedJSONResumesAfterInvalidRecord(t *testing.T) {
+	doc := `{"text":"` + testPlaceholder + `"}`
+	restored := `{"text":"` + testOriginal + `"}`
+	for _, separator := range []byte{'\n', 0x1e} {
+		for _, invalid := range []string{
+			`{"text":`, `{"broken" !}`, `{"large":"` + strings.Repeat("x", 300) + `"}`,
+		} {
+			frame := func(a, b string) string {
+				if separator == '\n' {
+					return a + "\r\n" + invalid + "\r\n" + b + "\r\n"
+				}
+				rs := string(separator)
+				return rs + a + "\n" + rs + invalid + "\n" + rs + b + "\n"
+			}
+			input := frame(doc, doc)
+			want := frame(restored, restored)
+			for _, reader := range []io.Reader{strings.NewReader(input), iotest.OneByteReader(strings.NewReader(input))} {
+				r := NewJSONRestoringReader(io.NopCloser(reader), chatEngine(t), 120, separator)
+				got, err := io.ReadAll(r)
+				if err != nil || string(got) != want {
+					t.Fatalf("separator = %d: got %q, want %q, error = %v", separator, got, want, err)
+				}
+			}
+		}
 	}
 }

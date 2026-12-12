@@ -124,7 +124,10 @@ func (e *pendingDeltaEvent) emit(extra string) []byte {
 		appendDeltaText(e.obj, e.deltaLoc, extra)
 	}
 	b, _ := json.Marshal(e.obj)
+	return e.emitData(b)
+}
 
+func (e *pendingDeltaEvent) emitData(b []byte) []byte {
 	var out bytes.Buffer
 	for _, ln := range e.before {
 		if len(ln) == 0 {
@@ -427,7 +430,7 @@ func (r *SSERestoringReader) handleEvent(event []byte) {
 	if parsed.isTerminal || streamEnd {
 		r.flushPendingDelta(streamEnd || r.pendingTextDelta())
 		r.flushChatAll()
-		r.outBuf.Write(r.restorer.Restore(event))
+		r.writeFallbackEvent(event, parsed, obj != nil)
 		return
 	}
 
@@ -439,10 +442,23 @@ func (r *SSERestoringReader) handleEvent(event []byte) {
 	loc, isDelta := findTextDelta(parsed, obj)
 	if !isDelta {
 		r.flushPendingDelta(r.pendingTextDelta() && terminalByJSONType(obj))
-		r.outBuf.Write(r.restorer.Restore(event))
+		r.writeFallbackEvent(event, parsed, obj != nil)
 		return
 	}
 	r.stageDelta(parsed, obj, loc, r.textRestorer)
+}
+
+func (r *SSERestoringReader) writeFallbackEvent(event []byte, parsed parsedEvent, structured bool) {
+	if !structured {
+		r.outBuf.Write(r.restorer.Restore(event))
+		return
+	}
+	restored := r.restorer.RestoreJSONBody(parsed.data)
+	if bytes.Equal(restored, parsed.data) {
+		r.outBuf.Write(event)
+		return
+	}
+	r.outBuf.Write(parsed.withObject(nil).emitData(restored))
 }
 
 func (r *SSERestoringReader) pendingTextDelta() bool {

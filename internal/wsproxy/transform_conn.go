@@ -44,6 +44,9 @@ func NewTransformConn(conn io.ReadWriteCloser, redactor redact.Redactor, restore
 			if restorer == nil {
 				return append([]byte(nil), payload...)
 			}
+			if json.Valid(payload) {
+				return restorer.RestoreJSONBody(payload)
+			}
 			return restorer.Restore(payload)
 		}),
 		writeState: newFrameTransformer(true, func(payload []byte) []byte {

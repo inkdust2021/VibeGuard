@@ -297,3 +297,16 @@ func TestToolArgumentsRestoreWithSSELineEndings(t *testing.T) {
 		})
 	}
 }
+
+func TestSSEJSONFallbackEscapesRestoredStrings(t *testing.T) {
+	for _, kind := range []string{"response.refusal.done", "response.reasoning_summary_part.added"} {
+		t.Run(kind, func(t *testing.T) {
+			objs := toolSSEObjects(t, "id: 111\n"+toolSSE(t, kind, map[string]any{
+				"refusal": testPlaceholder, "sequence_number": json.Number("9007199254740993"),
+			}))
+			if len(objs) != 1 || objs[0]["refusal"] != toolArgumentOriginal || objs[0]["sequence_number"] != json.Number("9007199254740993") {
+				t.Fatalf("fallback event changed meaning: %v", objs)
+			}
+		})
+	}
+}
