@@ -74,17 +74,14 @@ func (e *Engine) RestoreJSONString(input []byte) []byte {
 	return e.restore(input, true)
 }
 
-func (e *Engine) restore(input []byte, escapeJSON bool) []byte {
-	if len(input) == 0 {
-		return input
-	}
+type replacement struct {
+	start int
+	end   int
+	orig  string
+}
 
-	type repl struct {
-		start int
-		end   int
-		orig  string
-	}
-	var repls []repl
+func (e *Engine) findReplacements(input []byte) []replacement {
+	var repls []replacement
 
 	// 1) Full prefix placeholders (e.g. "__VG_...__" or "__VG_..." without trailing "__")
 	full := e.regexFull.FindAllIndex(input, -1)
@@ -97,7 +94,7 @@ func (e *Engine) restore(input []byte, escapeJSON bool) []byte {
 		normalized := e.normalizeToken(token)
 		original, ok := e.session.Lookup(normalized)
 		if ok {
-			repls = append(repls, repl{start: start, end: end, orig: original})
+			repls = append(repls, replacement{start: start, end: end, orig: original})
 		}
 	}
 
@@ -117,13 +114,9 @@ func (e *Engine) restore(input []byte, escapeJSON bool) []byte {
 			normalized := e.normalizeToken(token)
 			original, ok := e.session.Lookup(normalized)
 			if ok {
-				repls = append(repls, repl{start: start, end: end, orig: original})
+				repls = append(repls, replacement{start: start, end: end, orig: original})
 			}
 		}
-	}
-
-	if len(repls) == 0 {
-		return input
 	}
 
 	// Order by start asc; drop overlaps defensively.
@@ -133,6 +126,15 @@ func (e *Engine) restore(input []byte, escapeJSON bool) []byte {
 		}
 		return repls[i].end < repls[j].end
 	})
+
+	return repls
+}
+
+func (e *Engine) restore(input []byte, escapeJSON bool) []byte {
+	repls := e.findReplacements(input)
+	if len(repls) == 0 {
+		return input
+	}
 
 	out := make([]byte, 0, len(input))
 	last := 0

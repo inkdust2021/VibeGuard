@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/inkdust2021/vibeguard/internal/redact"
+	"github.com/inkdust2021/vibeguard/internal/restore"
 )
 
 func redactChatToolCalls(redactEng redact.Redactor, v any) (any, []redact.Match, bool, error) {
@@ -27,7 +28,8 @@ func redactChatToolCalls(redactEng redact.Redactor, v any) (any, []redact.Match,
 
 func redactFunctionCall(redactEng redact.Redactor, v any) (any, []redact.Match, bool, error) {
 	call, _ := v.(map[string]any)
-	value, matches, changed, err := redactSerializedToolArguments(redactEng, call["arguments"])
+	name, _ := call["name"].(string)
+	value, matches, changed, err := redactSerializedToolArguments(redactEng, call["arguments"], name)
 	if changed {
 		call["arguments"] = value
 	}
@@ -37,7 +39,7 @@ func redactFunctionCall(redactEng redact.Redactor, v any) (any, []redact.Match, 
 // Function arguments arrive as JSON serialized inside a string. Redacting the
 // decoded values keeps broad rules from consuming delimiters. Copy other bytes
 // verbatim so duplicate keys, numbers and formatting survive the rewrite.
-func redactSerializedToolArguments(redactEng redact.Redactor, v any) (any, []redact.Match, bool, error) {
+func redactSerializedToolArguments(redactEng redact.Redactor, v any, name string) (any, []redact.Match, bool, error) {
 	args, ok := v.(string)
 	if !ok {
 		return v, nil, false, nil
@@ -52,6 +54,8 @@ func redactSerializedToolArguments(redactEng redact.Redactor, v any) (any, []red
 	var out strings.Builder
 	var matches []redact.Match
 	var stack []json.Delim
+	var key string
+	bash := restore.IsBashTool(name)
 	copied := 0
 	for {
 		start := int(dec.InputOffset())
@@ -76,9 +80,18 @@ func redactSerializedToolArguments(redactEng redact.Redactor, v any) (any, []red
 			// the following value, which may be a scalar or a container.
 			if len(stack) > 0 && stack[len(stack)-1] == '{' {
 				stack[len(stack)-1] = ':'
+				if len(stack) == 1 {
+					key = token
+				}
 				continue
 			}
-			replacement, ms := redactEng.RedactWithMatches([]byte(token))
+			var replacement []byte
+			var ms []redact.Match
+			if bash && len(stack) == 1 && stack[0] == ':' && key == "command" {
+				replacement, ms = redactBashCommand(redactEng, token)
+			} else {
+				replacement, ms = redactEng.RedactWithMatches([]byte(token))
+			}
 			if len(ms) > 0 {
 				end := int(dec.InputOffset())
 				start += strings.IndexByte(args[start:end], '"')
@@ -98,6 +111,28 @@ func redactSerializedToolArguments(redactEng redact.Redactor, v any) (any, []red
 	}
 	out.WriteString(args[copied:])
 	return out.String(), matches, true, nil
+}
+
+func redactToolInput(redactEng redact.Redactor, value any, name string) (any, []redact.Match) {
+	obj, ok := value.(map[string]any)
+	if !ok || !restore.IsBashTool(name) {
+		return redactToolArgumentStrings(redactEng, value)
+	}
+	var all []redact.Match
+	for key, item := range obj {
+		if command, ok := item.(string); key == "command" && ok {
+			out, matches := redactBashCommand(redactEng, command)
+			if len(matches) > 0 {
+				obj[key] = string(out)
+			}
+			all = append(all, matches...)
+			continue
+		}
+		next, matches := redactToolArgumentStrings(redactEng, item)
+		obj[key] = next
+		all = append(all, matches...)
+	}
+	return obj, all
 }
 
 func redactToolArgumentStrings(redactEng redact.Redactor, value any) (any, []redact.Match) {

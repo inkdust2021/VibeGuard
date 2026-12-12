@@ -23,7 +23,7 @@ type chatChannel struct {
 }
 
 type chatStreamState struct {
-	restorers map[chatChannel]*textStreamRestorer
+	restorers map[chatChannel]deltaRestorer
 	order     []chatChannel
 	meta      map[string]any // id/object/created/model copied into synthetic flush chunks
 	lineSep   []byte
@@ -32,21 +32,35 @@ type chatStreamState struct {
 
 var chatTextFields = []string{"content", "reasoning_content", "reasoning", "refusal"}
 
-func (r *SSERestoringReader) restoreChatFragment(ch chatChannel, fragment string, finished bool) string {
-	t, ok := r.chat.restorers[ch]
-	if !ok {
-		t = newTextStreamRestorer(r.restorer)
-		if ch.field == "tool_calls" || ch.field == "function_call" {
-			t.restore = r.restorer.RestoreJSONString
+func (r *SSERestoringReader) chatRestorer(ch chatChannel, tool bool) deltaRestorer {
+	t := r.chat.restorers[ch]
+	if t == nil {
+		if tool {
+			t = newToolArgumentRestorer(r.restorer)
+		} else {
+			t = newTextStreamRestorer(r.restorer)
 		}
 		r.chat.restorers[ch] = t
 		r.chat.order = append(r.chat.order, ch)
 	}
-	out := t.Feed(fragment)
-	if finished {
-		out += t.Flush()
+	return t
+}
+
+func (r *SSERestoringReader) restoreChatCall(ch chatChannel, fn map[string]any, finished bool) {
+	name, _ := fn["name"].(string)
+	args, hasArgs := fn["arguments"].(string)
+	if name == "" && (!hasArgs || args == "") {
+		return
 	}
-	return out
+	state := r.chatRestorer(ch, true).(*toolArgumentRestorer)
+	state.addName(name)
+	if hasArgs {
+		out := state.Feed(args)
+		if finished {
+			out += state.Flush()
+		}
+		fn["arguments"] = out
+	}
 }
 
 func intField(v any, fallback int) int {
@@ -85,7 +99,7 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent, obj map[string]
 	r.flushPendingDelta(r.pendingTextDelta())
 
 	if r.chat == nil {
-		r.chat = &chatStreamState{restorers: map[chatChannel]*textStreamRestorer{}}
+		r.chat = &chatStreamState{restorers: map[chatChannel]deltaRestorer{}}
 	}
 	r.chat.lineSep, r.chat.eventSep = parsed.lineSep, parsed.eventSep
 	meta := map[string]any{}
@@ -106,14 +120,16 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent, obj map[string]
 		if delta, ok := cm["delta"].(map[string]any); ok {
 			for _, field := range chatTextFields {
 				if s, ok := delta[field].(string); ok && s != "" {
-					delta[field] = r.restoreChatFragment(chatChannel{choice: choiceIdx, field: field}, s, finished)
+					state := r.chatRestorer(chatChannel{choice: choiceIdx, field: field}, false)
+					out := state.Feed(s)
+					if finished {
+						out += state.Flush()
+					}
+					delta[field] = out
 				}
 			}
 			if fn, ok := delta["function_call"].(map[string]any); ok {
-				if args, ok := fn["arguments"].(string); ok && args != "" {
-					ch := chatChannel{choice: choiceIdx, field: "function_call"}
-					fn["arguments"] = r.restoreChatFragment(ch, args, finished)
-				}
+				r.restoreChatCall(chatChannel{choice: choiceIdx, field: "function_call"}, fn, finished)
 			}
 			if tcs, ok := delta["tool_calls"].([]any); ok {
 				for tpos, tc := range tcs {
@@ -125,10 +141,8 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent, obj map[string]
 					if !ok {
 						continue
 					}
-					if s, ok := fn["arguments"].(string); ok && s != "" {
-						ch := chatChannel{choice: choiceIdx, field: "tool_calls", tool: intField(tcm["index"], tpos)}
-						fn["arguments"] = r.restoreChatFragment(ch, s, finished)
-					}
+					ch := chatChannel{choice: choiceIdx, field: "tool_calls", tool: intField(tcm["index"], tpos)}
+					r.restoreChatCall(ch, fn, finished)
 				}
 			}
 		}

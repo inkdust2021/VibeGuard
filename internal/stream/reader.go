@@ -21,6 +21,7 @@ type SSERestoringReader struct {
 	outBuf   bytes.Buffer // restored bytes ready for downstream
 	readBuf  []byte       // reusable upstream read buffer
 	readErr  error        // returned once buffered output has been read
+	skipLF   bool         // the previous event ended on a CR at the read boundary
 
 	// pendingDelta stores the most recent delta event. On stream end, we flush the tail into it
 	// to avoid losing buffered placeholder prefixes (e.g. the stream ends with "__V").
@@ -29,7 +30,7 @@ type SSERestoringReader struct {
 	// chat holds per-channel restorers for Chat Completions streams (see chat_completions.go).
 	chat *chatStreamState
 
-	toolArguments map[toolArgumentChannel]*textStreamRestorer
+	toolArguments map[toolArgumentChannel]*toolArgumentRestorer
 }
 
 // NewSSERestoringReader creates a new SSE restoring reader
@@ -59,10 +60,15 @@ func (r *SSERestoringReader) Read(p []byte) (int, error) {
 		// Read from upstream into internal buffer
 		n, err := r.upstream.Read(r.readBuf)
 		if n > 0 {
-			r.buf.Write(r.readBuf[:n])
+			data := r.readBuf[:n]
+			if r.skipLF && data[0] == '\n' {
+				data = data[1:]
+			}
+			r.skipLF = false
+			r.buf.Write(data)
 		}
 
-		// Process complete SSE events (delimited by \n\n or \r\n\r\n)
+		// Process complete SSE events, including mixed line endings.
 		for {
 			data := r.buf.Bytes()
 			idx, sepLen := findSSEEventDelimiter(data)
@@ -72,6 +78,7 @@ func (r *SSERestoringReader) Read(p []byte) (int, error) {
 
 			// Extract complete event (including delimiter)
 			event := r.buf.Next(idx + sepLen)
+			r.skipLF = r.buf.Len() == 0 && event[len(event)-1] == '\r'
 			r.handleEvent(event)
 		}
 
@@ -99,7 +106,7 @@ type pendingDeltaEvent struct {
 	before   [][]byte // non-data lines before the first data line
 	after    [][]byte // non-data lines after data lines
 	deltaLoc deltaTextLocation
-	restorer *textStreamRestorer
+	restorer deltaRestorer
 	obj      map[string]any
 }
 
@@ -133,6 +140,11 @@ func (e *pendingDeltaEvent) emit(extra string) []byte {
 	}
 	out.Write(e.eventSep)
 	return out.Bytes()
+}
+
+type deltaRestorer interface {
+	Feed(string) string
+	Flush() string
 }
 
 type textStreamRestorer struct {
@@ -251,19 +263,32 @@ func suffixPrefixLen(data, prefix []byte) int {
 	return 0
 }
 
-func findSSEEventDelimiter(data []byte) (idx int, sepLen int) {
-	// Prefer CRLFCRLF if present earlier than LFLF
-	idxCRLF := bytes.Index(data, []byte("\r\n\r\n"))
-	idxLF := bytes.Index(data, []byte("\n\n"))
+func findSSEEventDelimiter(data []byte) (idx, sepLen int) {
+	previousBreak := -1
+	for start := 0; start < len(data); {
+		lineEnd, width := sseLineEnding(data[start:])
+		if lineEnd < 0 {
+			break
+		}
+		end := start + lineEnd + width
+		if lineEnd == 0 && previousBreak >= 0 {
+			return previousBreak, end - previousBreak
+		}
+		previousBreak = start + lineEnd
+		start = end
+	}
+	return -1, 0
+}
 
-	switch {
-	case idxCRLF != -1 && (idxLF == -1 || idxCRLF < idxLF):
-		return idxCRLF, 4
-	case idxLF != -1:
-		return idxLF, 2
-	default:
+func sseLineEnding(data []byte) (index, width int) {
+	index = bytes.IndexAny(data, "\r\n")
+	if index < 0 {
 		return -1, 0
 	}
+	if data[index] == '\r' && index+1 < len(data) && data[index+1] == '\n' {
+		return index, 2
+	}
+	return index, 1
 }
 
 // RestoringReader restores placeholders for arbitrary "continuous byte streams" (supports across chunk boundaries).
@@ -399,7 +424,7 @@ func (r *SSERestoringReader) pendingTextDelta() bool {
 	return r.pendingDelta != nil && r.pendingDelta.restorer == r.textRestorer
 }
 
-func (r *SSERestoringReader) stageDelta(parsed parsedEvent, obj map[string]any, loc deltaTextLocation, state *textStreamRestorer) {
+func (r *SSERestoringReader) stageDelta(parsed parsedEvent, obj map[string]any, loc deltaTextLocation, state deltaRestorer) {
 	r.flushPendingDelta(false)
 	text, _ := getDeltaText(obj, loc)
 	setDeltaText(obj, loc, state.Feed(text))
@@ -442,20 +467,17 @@ func parseSSEEvent(event []byte) (parsedEvent, bool) {
 		p.lineSep = []byte("\r\n")
 	}
 
-	body := event
-	if len(event) >= len(p.eventSep) && bytes.HasSuffix(event, p.eventSep) {
-		body = event[:len(event)-len(p.eventSep)]
-	}
-
-	lines := bytes.Split(body, []byte("\n"))
 	seenData := false
 	var dataLines [][]byte
 
-	for _, raw := range lines {
-		if len(raw) == 0 {
-			continue
+	for body := event; len(body) > 0; {
+		index, width := sseLineEnding(body)
+		ln := body
+		if index >= 0 {
+			ln, body = body[:index], body[index+width:]
+		} else {
+			body = nil
 		}
-		ln := bytes.TrimSuffix(raw, []byte("\r"))
 		if len(ln) == 0 {
 			continue
 		}

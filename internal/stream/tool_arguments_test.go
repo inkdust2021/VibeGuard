@@ -177,3 +177,123 @@ func TestResponsesToolArgumentsRestoreAcrossItemsAndSnapshots(t *testing.T) {
 	assertToolArgument(t, args[0], toolArgumentOriginal)
 	assertToolArgument(t, args[1], "prefix-"+toolArgumentOriginal)
 }
+
+func TestToolArgumentsRestoreBashQuotingAcrossProtocols(t *testing.T) {
+	const original = "O'Brien"
+	const restored = "cat -- './O'\\''Brien.txt'"
+	for _, protocol := range []string{"Anthropic", "Responses", "Chat Completions"} {
+		t.Run(protocol, func(t *testing.T) {
+			var events []string
+			args := `{"command":"cat -- './` + testPlaceholder + `.txt'","metadata":9007199254740993}`
+			var fragments []string
+			// Include cuts inside the placeholder, the JSON quotes and the
+			// closing brace so Bash restoration requires the entire object.
+			for i := range args {
+				fragments = append(fragments, args[i:i+1])
+			}
+			location := deltaTextLocation{}
+			switch protocol {
+			case "Anthropic":
+				events = append(events, toolSSE(t, "content_block_start", map[string]any{
+					"index": 0, "content_block": map[string]any{"type": "tool_use", "name": "Bash", "input": map[string]any{}},
+				}))
+				for _, part := range fragments {
+					events = append(events, toolSSE(t, "content_block_delta", map[string]any{
+						"index": 0, "delta": map[string]any{"type": "input_json_delta", "partial_json": part},
+					}))
+				}
+				events = append(events, toolSSE(t, "content_block_stop", map[string]any{"index": 0}))
+				location = deltaTextLocation{root: "delta", nested: "partial_json"}
+
+			case "Responses":
+				events = append(events, toolSSE(t, "response.output_item.added", map[string]any{
+					"output_index": 0, "item": map[string]any{"type": "function_call", "name": "Bash", "arguments": ""},
+				}))
+				for _, part := range fragments {
+					events = append(events, toolSSE(t, "response.function_call_arguments.delta", map[string]any{"output_index": 0, "delta": part}))
+				}
+				events = append(events, toolSSE(t, "response.function_call_arguments.done", map[string]any{"output_index": 0, "arguments": args}))
+				location = deltaTextLocation{root: "delta"}
+
+			case "Chat Completions":
+				call := func(fn map[string]any) string {
+					return chunk(t, map[string]any{"tool_calls": []any{map[string]any{"index": 0, "function": fn}}}, nil)
+				}
+				events = append(events, call(map[string]any{"name": "Ba", "arguments": ""}), call(map[string]any{"name": "sh"}))
+				for _, part := range fragments {
+					events = append(events, call(map[string]any{"arguments": part}))
+				}
+				events = append(events, chunk(t, map[string]any{}, "tool_calls"))
+			}
+
+			out := readChatStream(t, iotest.OneByteReader(strings.NewReader(strings.Join(events, ""))), chatEngineWithOriginal(t, original))
+			if protocol == "Chat Completions" {
+				_, got := collect(t, out)
+				assertBashArguments(t, got, restored)
+				return
+			}
+			var received strings.Builder
+			for _, line := range strings.Split(out, "\n") {
+				if !strings.HasPrefix(line, "data: {") {
+					continue
+				}
+				obj, ok := decodeJSONObject([]byte(strings.TrimPrefix(line, "data: ")))
+				if !ok {
+					t.Fatalf("malformed SSE: %q", line)
+				}
+				if delta, ok := getDeltaText(obj, location); ok {
+					received.WriteString(delta)
+				}
+				if obj["type"] == "response.function_call_arguments.done" {
+					assertBashArguments(t, obj["arguments"].(string), restored)
+				}
+			}
+			assertBashArguments(t, received.String(), restored)
+		})
+	}
+}
+
+func assertBashArguments(t *testing.T, args, restored string) {
+	t.Helper()
+	var parsed struct {
+		Command  string
+		Metadata json.Number
+	}
+	if err := json.Unmarshal([]byte(args), &parsed); err != nil || parsed.Command != restored || parsed.Metadata != "9007199254740993" {
+		t.Fatalf("arguments = %q, want command %q and exact metadata, error = %v", args, restored, err)
+	}
+}
+
+func TestToolArgumentsRestoreWithSSELineEndings(t *testing.T) {
+	for _, tc := range []struct {
+		name, lineEnd, eventEnd string
+	}{
+		{"LF", "\n", "\n\n"},
+		{"CRLF", "\r\n", "\r\n\r\n"},
+		{"mixed LF then CRLF", "\n", "\n\r\n"},
+		{"CR only", "\r", "\r\r"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			makeEvent := func(part string) string {
+				event := toolSSE(t, "content_block_delta", map[string]any{
+					"index": 0, "delta": map[string]any{"type": "input_json_delta", "partial_json": part},
+				})
+				return strings.ReplaceAll(strings.TrimSuffix(event, "\n\n"), "\n", tc.lineEnd) + tc.eventEnd
+			}
+			wire := makeEvent(`{"value":"`+testPlaceholder[:7]) + makeEvent(testPlaceholder[7:]+`"}`)
+			out := readChatStream(t, iotest.OneByteReader(strings.NewReader(wire)), chatEngineWithOriginal(t, toolArgumentOriginal))
+			out = strings.ReplaceAll(strings.ReplaceAll(out, "\r\n", "\n"), "\r", "\n")
+			var args strings.Builder
+			for _, line := range strings.Split(out, "\n") {
+				if strings.HasPrefix(line, "data: {") {
+					obj, ok := decodeJSONObject([]byte(strings.TrimPrefix(line, "data: ")))
+					if !ok {
+						t.Fatalf("malformed SSE: %q", line)
+					}
+					args.WriteString(obj["delta"].(map[string]any)["partial_json"].(string))
+				}
+			}
+			assertToolArgument(t, args.String(), toolArgumentOriginal)
+		})
+	}
+}

@@ -26,6 +26,7 @@ ENV HOME=/root
 
 COPY --from=builder /out/vibeguard /usr/local/bin/vibeguard
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY THIRD_PARTY_NOTICES /usr/share/doc/vibeguard/THIRD_PARTY_NOTICES
 
 EXPOSE 28657
 

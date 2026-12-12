@@ -168,7 +168,10 @@ func redactJSONMessageItem(redactEng redact.Redactor, v any) (out any, matches [
 		case "function_call_output", "custom_tool_call_output":
 			fields = append(fields, field{"output", redactJSONMessageContent})
 		case "function_call":
-			fields = append(fields, field{"arguments", redactSerializedToolArguments})
+			name, _ := vv["name"].(string)
+			fields = append(fields, field{"arguments", func(eng redact.Redactor, args any) (any, []redact.Match, bool, error) {
+				return redactSerializedToolArguments(eng, args, name)
+			}})
 		case "custom_tool_call":
 			fields = append(fields, field{"input", redactJSONStringLike})
 		}
@@ -248,7 +251,8 @@ func redactJSONTextPart(redactEng redact.Redactor, v any) (out any, matches []re
 				return vv, ms, changed, err
 			}
 		case "tool_use":
-			nv, ms := redactToolArgumentStrings(redactEng, vv["input"])
+			name, _ := vv["name"].(string)
+			nv, ms := redactToolInput(redactEng, vv["input"], name)
 			if len(ms) > 0 {
 				vv["input"] = nv
 				return vv, ms, true, nil

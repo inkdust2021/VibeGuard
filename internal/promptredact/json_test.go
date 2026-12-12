@@ -124,3 +124,47 @@ func TestRedactJSONBodyKeepsFunctionArgumentFormattingAndDuplicateKeys(t *testin
 		t.Fatalf("arguments = %q, want %q", got, want)
 	}
 }
+
+func TestRedactBashHistoryUsesDecodedLiteralArguments(t *testing.T) {
+	const canary = "VG-SYNTHETIC O'Brien.txt"
+	command := "cat -- '/tmp/VG-SYNTHETIC O'\\''Brien.txt'"
+	for _, api := range []string{"Chat Completions", "Responses", "Anthropic Messages"} {
+		t.Run(api, func(t *testing.T) {
+			sess := session.NewManager(time.Hour, 100)
+			t.Cleanup(sess.Close)
+			eng := redact.NewEngine(sess, "__VG_")
+			eng.AddKeyword(canary, "PRIVATE")
+			args, err := json.Marshal(map[string]string{"command": command})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var req map[string]any
+			switch api {
+			case "Chat Completions":
+				req = map[string]any{"messages": []any{map[string]any{"role": "assistant", "tool_calls": []any{
+					map[string]any{"type": "function", "id": "call_1", "function": map[string]any{"name": "Bash", "arguments": string(args)}},
+				}}}}
+			case "Responses":
+				req = map[string]any{"input": []any{map[string]any{
+					"type": "function_call", "name": "Bash", "call_id": "call_1", "arguments": string(args),
+				}}}
+			case "Anthropic Messages":
+				req = map[string]any{"messages": []any{map[string]any{"role": "assistant", "content": []any{
+					map[string]any{"type": "tool_use", "name": "Bash", "id": "call_1", "input": map[string]any{"command": command}},
+				}}}}
+			}
+			body, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, matches, changed, err := RedactJSONBody(eng, body)
+			if err != nil || !changed || len(matches) != 1 || matches[0].Original != canary {
+				t.Fatalf("escaped value was not redacted: changed = %v, matches = %+v, error = %v", changed, matches, err)
+			}
+			if !json.Valid(out) || strings.Contains(string(out), "Brien.txt") || !strings.Contains(string(out), "__VG_PRIVATE_") ||
+				!strings.Contains(string(out), "call_1") {
+				t.Fatalf("tool history = %s", out)
+			}
+		})
+	}
+}

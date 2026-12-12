@@ -33,8 +33,11 @@ func (r *SSERestoringReader) handleToolArgumentEvent(parsed parsedEvent, obj map
 			return false
 		}
 		r.flushPendingDelta(false)
+		name, _ := block["name"].(string)
+		channel := toolArgumentChannel{anthropic: true, index: intField(obj["index"], -1)}
+		r.toolArgumentStream(channel).addName(name)
 		if input, ok := block["input"]; ok {
-			block["input"] = r.restoreJSONStrings(input)
+			block["input"], _ = r.restorer.RestoreToolInput(input, name)
 		}
 
 	case "content_block_stop":
@@ -54,8 +57,9 @@ func (r *SSERestoringReader) handleToolArgumentEvent(parsed parsedEvent, obj map
 
 	case "response.function_call_arguments.done":
 		id, _ := obj["item_id"].(string)
-		r.finishToolDelta(responseToolChannel(obj, id))
-		r.restoreArgumentString(obj)
+		channel := responseToolChannel(obj, id)
+		name := r.finishToolDelta(channel)
+		r.restoreArgumentString(obj, name)
 
 	case "response.output_text.done":
 		r.flushPendingDelta(r.pendingTextDelta())
@@ -76,9 +80,16 @@ func (r *SSERestoringReader) handleToolArgumentEvent(parsed parsedEvent, obj map
 		if !r.restoreResponseItem(item) {
 			return false
 		}
-		if item["type"] == "function_call" && kind == "response.output_item.done" {
+		if item["type"] == "function_call" {
 			id, _ := item["id"].(string)
-			r.finishToolDelta(responseToolChannel(obj, id))
+			channel := responseToolChannel(obj, id)
+			if kind == "response.output_item.done" {
+				r.finishToolDelta(channel)
+			} else {
+				name, _ := item["name"].(string)
+				r.toolArgumentStream(channel).addName(name)
+				r.flushPendingDelta(false)
+			}
 		} else {
 			r.flushPendingDelta(kind == "response.output_item.done" && r.pendingTextDelta())
 		}
@@ -106,35 +117,44 @@ func (r *SSERestoringReader) handleToolArgumentEvent(parsed parsedEvent, obj map
 }
 
 func (r *SSERestoringReader) stageToolDelta(parsed parsedEvent, obj map[string]any, loc deltaTextLocation, channel toolArgumentChannel) {
+	r.stageDelta(parsed, obj, loc, r.toolArgumentStream(channel))
+}
+
+func (r *SSERestoringReader) toolArgumentStream(channel toolArgumentChannel) *toolArgumentRestorer {
 	if r.toolArguments == nil {
-		r.toolArguments = make(map[toolArgumentChannel]*textStreamRestorer)
+		r.toolArguments = make(map[toolArgumentChannel]*toolArgumentRestorer)
 	}
 	state := r.toolArguments[channel]
 	if state == nil {
-		state = newTextStreamRestorer(r.restorer)
-		state.restore = r.restorer.RestoreJSONString
+		state = newToolArgumentRestorer(r.restorer)
 		r.toolArguments[channel] = state
 	}
-	r.stageDelta(parsed, obj, loc, state)
+	return state
 }
 
-func (r *SSERestoringReader) finishToolDelta(channel toolArgumentChannel) {
+func (r *SSERestoringReader) finishToolDelta(channel toolArgumentChannel) string {
+	state := r.toolArguments[channel]
 	// Flush into the original delta when it is still pending. Complete JSON
 	// arguments already released their last bytes before the stop event.
-	r.flushPendingDelta(r.pendingDelta != nil && r.pendingDelta.restorer == r.toolArguments[channel])
+	r.flushPendingDelta(r.pendingDelta != nil && r.pendingDelta.restorer == state)
 	delete(r.toolArguments, channel)
+	if state == nil {
+		return ""
+	}
+	return state.name
 }
 
-func (r *SSERestoringReader) restoreArgumentString(obj map[string]any) {
+func (r *SSERestoringReader) restoreArgumentString(obj map[string]any, name string) {
 	if args, ok := obj["arguments"].(string); ok {
-		obj["arguments"] = string(r.restorer.RestoreJSONString([]byte(args)))
+		obj["arguments"] = r.restorer.RestoreToolArguments(args, name)
 	}
 }
 
 func (r *SSERestoringReader) restoreResponseItem(item map[string]any) bool {
 	switch item["type"] {
 	case "function_call":
-		r.restoreArgumentString(item)
+		name, _ := item["name"].(string)
+		r.restoreArgumentString(item, name)
 	case "message":
 		if content, ok := item["content"]; ok {
 			item["content"] = r.restoreJSONStrings(content)

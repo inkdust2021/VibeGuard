@@ -1,0 +1,114 @@
+package stream
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"strings"
+	"testing"
+	"testing/iotest"
+)
+
+func TestJSONRestoringReaderRestoresToolResponses(t *testing.T) {
+	const original = `path "quoted" \ value`
+	args := `{"path":"` + testPlaceholder + `","number":9007199254740993}`
+	cases := []struct {
+		name, body string
+	}{
+		{"Chat Completions", `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":` + quoteTestJSON(t, args) + `}}]}}]}`},
+		{"legacy Chat Completions", `{"choices":[{"message":{"role":"assistant","function_call":{"name":"read","arguments":` + quoteTestJSON(t, args) + `}}}]}`},
+		{"Responses", `{"object":"response","output":[{"type":"function_call","call_id":"call_1","name":"read","arguments":` + quoteTestJSON(t, args) + `}]}`},
+		{"Anthropic Messages", `{"type":"message","content":[{"type":"tool_use","id":"call_1","name":"read","input":` + args + `}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured []string
+			for i, input := range []string{" \n" + tc.body, " \n" + tc.body + "\n"} {
+				engine := chatEngineWithOriginal(t, original)
+				if i == 0 {
+					captured = append(captured, string(engine.RestoreJSONBody([]byte(input))))
+					continue
+				}
+				source := io.NopCloser(iotest.OneByteReader(strings.NewReader(input)))
+				out, err := io.ReadAll(NewJSONRestoringReader(source, engine, 1<<20, false))
+				if err != nil {
+					t.Fatal(err)
+				}
+				captured = append(captured, string(out))
+			}
+			if strings.TrimSpace(captured[0]) != strings.TrimSpace(captured[1]) || !strings.HasPrefix(captured[1], " \n") ||
+				!strings.HasSuffix(captured[1], "\n") {
+				t.Fatalf("chunked JSON differed from a complete response: %q", captured)
+			}
+
+			var doc any
+			d := json.NewDecoder(strings.NewReader(captured[1]))
+			d.UseNumber()
+			if err := d.Decode(&doc); err != nil {
+				t.Fatal(err)
+			}
+
+			var restoredArgs any
+			obj := doc.(map[string]any)
+			switch {
+			case obj["choices"] != nil:
+				msg := obj["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
+				if raw, ok := msg["tool_calls"].([]any); ok {
+					call := raw[0].(map[string]any)
+					if call["id"] != "call_1" {
+						t.Fatalf("call ID changed: %v", call["id"])
+					}
+					restoredArgs = call["function"].(map[string]any)["arguments"]
+				} else {
+					restoredArgs = msg["function_call"].(map[string]any)["arguments"]
+				}
+			case obj["output"] != nil:
+				restoredArgs = obj["output"].([]any)[0].(map[string]any)["arguments"]
+			default:
+				restoredArgs = obj["content"].([]any)[0].(map[string]any)["input"]
+			}
+			if inner, ok := restoredArgs.(string); ok {
+				d := json.NewDecoder(strings.NewReader(inner))
+				d.UseNumber()
+				if err := d.Decode(&restoredArgs); err != nil {
+					t.Fatal(err)
+				}
+			}
+			arg := restoredArgs.(map[string]any)
+			if arg["path"] != original || arg["number"] != json.Number("9007199254740993") {
+				t.Fatalf("tool arguments changed: %v", arg)
+			}
+		})
+	}
+}
+
+func quoteTestJSON(t *testing.T, value string) string {
+	t.Helper()
+	b, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestJSONRestoringReaderPreservesDocumentSeparatorsAndBound(t *testing.T) {
+	for _, separator := range []string{"\r\n", "\x1e"} {
+		t.Run(quoteTestJSON(t, separator), func(t *testing.T) {
+			engine := chatEngine(t)
+			recordSeparated := separator == "\x1e"
+			doc := `{"text":"` + testPlaceholder + `"}`
+			large := `{"oversized":"` + strings.Repeat("x", 300) + `","text":"` + testPlaceholder + `"}`
+			input := separator + doc + separator + doc + separator + large + "\n"
+			source := io.NopCloser(bytes.NewBufferString(input))
+			out, err := io.ReadAll(NewJSONRestoringReader(source, engine, 128, recordSeparated))
+			if err != nil {
+				t.Fatal(err)
+			}
+			restored := `{"text":"` + testOriginal + `"}`
+			want := separator + restored + separator + restored + separator + large + "\n"
+			if string(out) != want {
+				t.Fatalf("output = %q, want %q", out, want)
+			}
+		})
+	}
+}

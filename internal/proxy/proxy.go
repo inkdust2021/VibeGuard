@@ -851,8 +851,10 @@ func (s *Server) setupHandlers() {
 
 			// Streaming JSON (common in some compatible gateways/proxies): Content-Length may be -1.
 			// If we ReadAll here before restoring, downstream sees no output for a long time (CLI appears "stuck").
-			// When length is unknown, restore in a streaming way (supports placeholders across chunk boundaries).
-			if resp.ContentLength < 0 {
+			// Decode one JSON document at a time with a bounded buffer.
+			lowerType := strings.ToLower(contentType)
+			recordSeparated := strings.Contains(lowerType, "json-seq")
+			if resp.ContentLength < 0 || recordSeparated || strings.Contains(lowerType, "ndjson") {
 				if auditID > 0 {
 					s.admin.UpdateAudit(auditID, func(ev *admin.AuditEvent) { ev.RestoreApplied = true })
 				}
@@ -861,7 +863,7 @@ func (s *Server) setupHandlers() {
 					up := newCaptureBuffer(dbgMaxBody)
 					down := newCaptureBuffer(dbgMaxBody)
 					upstream := &captureReadCloser{rc: resp.Body, w: up}
-					restoring := stream.NewRestoringReader(upstream, rt.restoreEng)
+					restoring := stream.NewJSONRestoringReader(upstream, rt.restoreEng, maxTextBodyBytes, recordSeparated)
 					downstream := &captureReadCloser{
 						rc: restoring,
 						w:  down,
@@ -886,7 +888,7 @@ func (s *Server) setupHandlers() {
 					}
 					resp.Body = downstream
 				} else {
-					resp.Body = stream.NewRestoringReader(resp.Body, rt.restoreEng)
+					resp.Body = stream.NewJSONRestoringReader(resp.Body, rt.restoreEng, maxTextBodyBytes, recordSeparated)
 				}
 				resp.ContentLength = -1
 				resp.Header.Del("Content-Length")
@@ -925,7 +927,7 @@ func (s *Server) setupHandlers() {
 				s.admin.UpdateAudit(auditID, func(ev *admin.AuditEvent) { ev.RestoreApplied = true })
 			}
 			stats.RestoredRequests.Add(1)
-			restored := rt.restoreEng.Restore(body)
+			restored := rt.restoreEng.RestoreJSONBody(body)
 			resp.Body = io.NopCloser(bytes.NewReader(restored))
 			resp.ContentLength = int64(len(restored))
 			resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(restored)))
