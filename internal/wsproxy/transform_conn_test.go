@@ -3,6 +3,7 @@ package wsproxy
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -222,5 +223,99 @@ func TestTransformConnRestoresFragmentedJSONWithoutChangingControlOrBinary(t *te
 	}
 	if len(got) != 0 {
 		t.Fatalf("%d unexpected trailing bytes", len(got))
+	}
+}
+
+func TestResponsesToolArgumentsSpanWebSocketMessages(t *testing.T) {
+	const placeholder = "__VG_PATH_02468ace1234__"
+	const original = `O'Brien "fixture" \ 文件.txt`
+	sess := session.NewManager(time.Minute, 16)
+	t.Cleanup(sess.Close)
+	sess.Register(placeholder, original)
+
+	var wire []byte
+	add := func(kind string, idx int, payload map[string]any) {
+		t.Helper()
+		payload["type"], payload["output_index"], payload["item_id"] = kind, idx, fmt.Sprintf("fc_%d", idx)
+		payload["sequence_number"] = json.Number("9007199254740993")
+		data, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame, err := buildFrame(true, wsOpcodeText, false, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire = append(wire, frame...)
+	}
+	for i, name := range []string{"Read", "Bash"} {
+		add("response.output_item.added", i, map[string]any{
+			"item": map[string]any{"type": "function_call", "name": name, "id": fmt.Sprintf("fc_%d", i)},
+		})
+	}
+	command := "printf '%s' './" + placeholder + "'"
+	readArgs, _ := json.Marshal(map[string]string{"value": placeholder})
+	bashArgs, _ := json.Marshal(map[string]string{"command": command})
+	for i, args := range [][]byte{readArgs, bashArgs} {
+		cut := bytes.Index(args, []byte(placeholder)) + 7
+		add("response.function_call_arguments.delta", i, map[string]any{"delta": string(args[:cut])})
+	}
+	ping, err := buildFrame(true, wsOpcodePing, false, []byte("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire = append(wire, ping...)
+	for i, args := range [][]byte{readArgs, bashArgs} {
+		cut := bytes.Index(args, []byte(placeholder)) + 7
+		add("response.function_call_arguments.delta", i, map[string]any{"delta": string(args[cut:])})
+		add("response.function_call_arguments.done", i, map[string]any{"arguments": string(args)})
+	}
+
+	conn := NewTransformConn(pipeReadWriteCloser{
+		Reader: iotest.OneByteReader(bytes.NewReader(wire)), Writer: io.Discard,
+	}, nil, restore.NewEngine(sess, "__VG_"))
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var merged [2]string
+	var final [2]string
+	var pingSeen bool
+	for len(got) > 0 {
+		frame, ok, err := parseFrame(got)
+		if err != nil || !ok {
+			t.Fatalf("frame lost: complete = %t, error = %v", ok, err)
+		}
+		got = got[frame.totalLen:]
+		if frame.opcode == wsOpcodePing {
+			pingSeen = string(frame.payload) == "fixture"
+			continue
+		}
+		var event struct {
+			Type, Delta, Arguments string
+			OutputIndex            int         `json:"output_index"`
+			Sequence               json.Number `json:"sequence_number"`
+		}
+		if err := json.Unmarshal(frame.payload, &event); err != nil || event.Sequence != "9007199254740993" {
+			t.Fatalf("event metadata corrupted: %s (%v)", frame.payload, err)
+		}
+		switch event.Type {
+		case "response.function_call_arguments.delta":
+			merged[event.OutputIndex] += event.Delta
+		case "response.function_call_arguments.done":
+			final[event.OutputIndex] = event.Arguments
+		}
+	}
+	for i, want := range []string{original, "printf '%s' './" + strings.ReplaceAll(original, "'", "'\\''") + "'"} {
+		for _, arguments := range []string{merged[i], final[i]} {
+			var value map[string]string
+			key := []string{"value", "command"}[i]
+			if err := json.Unmarshal([]byte(arguments), &value); err != nil || value[key] != want {
+				t.Fatalf("tool %d value = %q, want %q, error = %v", i, value[key], want, err)
+			}
+		}
+	}
+	if !pingSeen {
+		t.Fatal("ping frame did not survive interleaved tool messages")
 	}
 }

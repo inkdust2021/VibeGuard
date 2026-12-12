@@ -12,6 +12,7 @@ import (
 	"github.com/inkdust2021/vibeguard/internal/promptredact"
 	"github.com/inkdust2021/vibeguard/internal/redact"
 	"github.com/inkdust2021/vibeguard/internal/restore"
+	"github.com/inkdust2021/vibeguard/internal/stream"
 )
 
 const (
@@ -38,17 +39,13 @@ type TransformConn struct {
 }
 
 func NewTransformConn(conn io.ReadWriteCloser, redactor redact.Redactor, restorer *restore.Engine) *TransformConn {
+	var restoreMessage readTransformFn
+	if restorer != nil {
+		restoreMessage = stream.NewResponsesMessageRestorer(restorer).Restore
+	}
 	return &TransformConn{
-		conn: conn,
-		readState: newFrameTransformer(false, func(payload []byte) []byte {
-			if restorer == nil {
-				return append([]byte(nil), payload...)
-			}
-			if json.Valid(payload) {
-				return restorer.RestoreJSONBody(payload)
-			}
-			return restorer.Restore(payload)
-		}),
+		conn:      conn,
+		readState: newFrameTransformer(false, restoreMessage),
 		writeState: newFrameTransformer(true, func(payload []byte) []byte {
 			if redactor == nil {
 				return append([]byte(nil), payload...)

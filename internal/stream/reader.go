@@ -32,7 +32,7 @@ type SSERestoringReader struct {
 	// chat holds per-channel restorers for Chat Completions streams (see chat_completions.go).
 	chat *chatStreamState
 
-	toolArguments map[toolArgumentChannel]*toolArgumentRestorer
+	toolArguments toolArgumentStreams
 }
 
 // NewSSERestoringReader creates a new SSE restoring reader

@@ -1,5 +1,7 @@
 package stream
 
+import "github.com/inkdust2021/vibeguard/internal/restore"
+
 type toolArgumentChannel struct {
 	anthropic bool
 	index     int
@@ -35,7 +37,7 @@ func (r *SSERestoringReader) handleToolArgumentEvent(parsed parsedEvent, obj map
 		r.flushPendingDelta(false)
 		name, _ := block["name"].(string)
 		channel := toolArgumentChannel{anthropic: true, index: intField(obj["index"], -1)}
-		r.toolArgumentStream(channel).addName(name)
+		r.toolArguments.get(channel, r.restorer).addName(name)
 		if input, ok := block["input"]; ok {
 			block["input"], _ = r.restorer.RestoreToolInput(input, name)
 		}
@@ -87,7 +89,7 @@ func (r *SSERestoringReader) handleToolArgumentEvent(parsed parsedEvent, obj map
 				r.finishToolDelta(channel)
 			} else {
 				name, _ := item["name"].(string)
-				r.toolArgumentStream(channel).addName(name)
+				r.toolArguments.get(channel, r.restorer).addName(name)
 				r.flushPendingDelta(false)
 			}
 		} else {
@@ -117,17 +119,19 @@ func (r *SSERestoringReader) handleToolArgumentEvent(parsed parsedEvent, obj map
 }
 
 func (r *SSERestoringReader) stageToolDelta(parsed parsedEvent, obj map[string]any, loc deltaTextLocation, channel toolArgumentChannel) {
-	r.stageDelta(parsed, obj, loc, r.toolArgumentStream(channel))
+	r.stageDelta(parsed, obj, loc, r.toolArguments.get(channel, r.restorer))
 }
 
-func (r *SSERestoringReader) toolArgumentStream(channel toolArgumentChannel) *toolArgumentRestorer {
-	if r.toolArguments == nil {
-		r.toolArguments = make(map[toolArgumentChannel]*toolArgumentRestorer)
+type toolArgumentStreams map[toolArgumentChannel]*toolArgumentRestorer
+
+func (m *toolArgumentStreams) get(channel toolArgumentChannel, engine *restore.Engine) *toolArgumentRestorer {
+	if *m == nil {
+		*m = make(toolArgumentStreams)
 	}
-	state := r.toolArguments[channel]
+	state := (*m)[channel]
 	if state == nil {
-		state = newToolArgumentRestorer(r.restorer)
-		r.toolArguments[channel] = state
+		state = newToolArgumentRestorer(engine)
+		(*m)[channel] = state
 	}
 	return state
 }
