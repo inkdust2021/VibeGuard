@@ -318,3 +318,39 @@ func TestJSONRequestMediaTypesApplyStructuredToolRedaction(t *testing.T) {
 		server.proxy.ServeHTTP(httptest.NewRecorder(), req)
 	}
 }
+
+func TestRequestsCanReuseTheSameToolValueAfterPrefixReload(t *testing.T) {
+	server := newStreamResponseTestServer(t)
+	const canary = "VG-SYNTHETIC-SAME-VALUE"
+	if err := server.config.Update(func(c *config.Config) {
+		c.Patterns.Keywords = []config.KeywordPattern{{Value: canary, Category: "TEST"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server.ReloadFromConfig()
+	server.proxy.OnRequest().DoFunc(func(req *http.Request, _ *goproxy.ProxyCtx) (*http.Request, *http.Response) {
+		var request struct{ Input string }
+		if err := json.NewDecoder(req.Body).Decode(&request); err != nil || request.Input == canary {
+			t.Fatalf("request did not send a placeholder: %v", err)
+		}
+		raw, _ := json.Marshal(map[string]string{"output": request.Input})
+		return req, &http.Response{
+			StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+			ContentLength: int64(len(raw)), Body: io.NopCloser(bytes.NewReader(raw)),
+		}
+	})
+	for _, prefix := range []string{"__VG_", "__VG_NEXT_", "__VG_"} {
+		if err := server.config.Update(func(c *config.Config) { c.Proxy.PlaceholderPrefix = prefix }); err != nil {
+			t.Fatal(err)
+		}
+		server.ReloadFromConfig()
+		req := httptest.NewRequest(http.MethodPost, "http://fixture.test/v1/responses", strings.NewReader(`{"input":"`+canary+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		server.proxy.ServeHTTP(w, req)
+		var response struct{ Output string }
+		if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Output != canary {
+			t.Fatalf("prefix %q: response = %q, error = %v", prefix, w.Body.Bytes(), err)
+		}
+	}
+}

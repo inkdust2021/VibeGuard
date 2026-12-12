@@ -272,7 +272,7 @@ func (e *Engine) RedactWithMatches(input []byte) ([]byte, []Match) {
 		m := &planned[i]
 		// Reuse existing mapping first (important for WAL restore across restarts),
 		// otherwise generate and register a new placeholder.
-		placeholder, ok := e.session.LookupReverse(m.Original)
+		placeholder, ok := e.session.LookupReverse(m.Original, e.prefix)
 		if !ok {
 			placeholder = e.session.GeneratePlaceholder(m.Original, m.Category, e.prefix)
 			e.session.Register(placeholder, m.Original)
