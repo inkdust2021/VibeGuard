@@ -51,3 +51,9 @@ func TestChunkedJSONResponseIsFlushed(t *testing.T) {
 		t.Fatalf("status = %d, flushed = %t, body = %q", w.Code, w.Flushed, w.Body)
 	}
 }
+
+func TestSSESniffAcceptsInitialUTF8BOM(t *testing.T) {
+	if !looksLikeSSEPrefix([]byte("\ufeffdata: {\"type\":\"message_start\"}\n\n")) {
+		t.Fatal("SSE prefix with an initial BOM was not recognized")
+	}
+}

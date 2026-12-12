@@ -1139,7 +1139,7 @@ func normalizeInterceptMode(mode string) string {
 func looksLikeSSEPrefix(prefix []byte) bool {
 	// SSE (Server-Sent Events) usually starts with fields like "data:" / "event:".
 	// Some upstreams/gateways may omit Content-Type, so we do a lightweight sniff via body prefix.
-	b := bytes.TrimLeft(prefix, "\r\n\t ")
+	b := bytes.TrimLeft(bytes.TrimPrefix(prefix, []byte("\ufeff")), "\r\n\t ")
 	if len(b) == 0 {
 		return false
 	}

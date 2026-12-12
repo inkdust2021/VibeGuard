@@ -79,3 +79,19 @@ func BenchmarkSSEEventFragmentation(b *testing.B) {
 		})
 	}
 }
+
+func TestSSEWithInitialUTF8BOM(t *testing.T) {
+	const original = `path "quoted" \ value`
+	event := chunk(t, map[string]any{"content": testPlaceholder}, nil)
+	for _, lineEnding := range []string{"\n", "\r\n", "\r"} {
+		t.Run(fmt.Sprintf("%q", lineEnding), func(t *testing.T) {
+			wire := "\ufeff" + strings.ReplaceAll(event+"data: [DONE]\n\n", "\n", lineEnding)
+			out := readChatStream(t, iotest.OneByteReader(strings.NewReader(wire)), chatEngineWithOriginal(t, original))
+			normalized := strings.ReplaceAll(strings.ReplaceAll(out, "\r\n", "\n"), "\r", "\n")
+			content, _ := collect(t, strings.TrimPrefix(normalized, "\ufeff"))
+			if content != original {
+				t.Fatalf("content = %q, want %q", content, original)
+			}
+		})
+	}
+}

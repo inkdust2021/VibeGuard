@@ -22,6 +22,7 @@ type SSERestoringReader struct {
 	readBuf  []byte       // reusable upstream read buffer
 	readErr  error        // returned once buffered output has been read
 	framing  sseEventFraming
+	started  bool
 	skipLF   bool // the previous event ended on a CR at the read boundary
 
 	// pendingDelta stores the most recent delta event. On stream end, we flush the tail into it
@@ -393,6 +394,11 @@ func (r *SSERestoringReader) flushPendingDelta(final bool) {
 }
 
 func (r *SSERestoringReader) handleEvent(event []byte) {
+	if !r.started {
+		r.started = true
+		// SSE permits a single UTF-8 BOM at the beginning of the stream.
+		event = bytes.TrimPrefix(event, []byte("\ufeff"))
+	}
 	if len(event) == 0 {
 		return
 	}
