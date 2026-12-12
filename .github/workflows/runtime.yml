@@ -1,0 +1,78 @@
+name: Release runtime regression tests
+
+on:
+  pull_request:
+    paths:
+      - 'cmd/vibeguard/**'
+      - 'internal/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'THIRD_PARTY_NOTICES'
+      - 'scripts/test-proxy-runtime.py'
+      - '.github/workflows/runtime.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    name: ${{ matrix.host.os }}/${{ matrix.host.arch }} ${{ matrix.variant }}
+    runs-on: ${{ matrix.host.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        host:
+          - {os: linux, arch: amd64, runner: ubuntu-24.04}
+          - {os: linux, arch: arm64, runner: ubuntu-24.04-arm}
+          - {os: darwin, arch: amd64, runner: macos-15-intel}
+          - {os: darwin, arch: arm64, runner: macos-15}
+          - {os: windows, arch: amd64, runner: windows-2025}
+          - {os: windows, arch: arm64, runner: windows-11-arm}
+        variant: [lite, full]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          architecture: ${{ matrix.host.arch }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build, unpack and run the release variant
+        env:
+          CGO_ENABLED: '0'
+          VG_RUNTIME_OS: ${{ matrix.host.os }}
+          VG_RUNTIME_ARCH: ${{ matrix.host.arch }}
+          VG_RUNTIME_VARIANT: ${{ matrix.variant }}
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+
+          variant = os.environ["VG_RUNTIME_VARIANT"]
+          expected = [os.environ["VG_RUNTIME_OS"], os.environ["VG_RUNTIME_ARCH"]]
+          actual = subprocess.check_output(["go", "env", "GOHOSTOS", "GOHOSTARCH"], text=True).split()
+          if actual != expected:
+              raise RuntimeError(f"runner architecture {actual}, expected {expected}")
+          with tempfile.TemporaryDirectory() as work:
+              directory = Path(work)
+              package = directory / "package"
+              package.mkdir()
+              filename = "vibeguard.exe" if expected[0] == "windows" else "vibeguard"
+              binary = package / filename
+              tags = ["-tags", "vibeguard_full"] if variant == "full" else []
+              subprocess.run(["go", "build", "-trimpath", "-buildvcs=false", *tags,
+                              "-o", str(binary), "./cmd/vibeguard"], check=True)
+              shutil.copyfile("THIRD_PARTY_NOTICES", package / "THIRD_PARTY_NOTICES")
+              archive = shutil.make_archive(str(directory / "release"),
+                                             "zip" if expected[0] == "windows" else "gztar", package)
+              unpacked = directory / "unpacked"
+              shutil.unpack_archive(archive, unpacked)
+              subprocess.run([sys.executable, "scripts/test-proxy-runtime.py",
+                              str(unpacked / filename), "--variant", variant], check=True)
