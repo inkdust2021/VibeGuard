@@ -291,7 +291,7 @@ func (e *Engine) RedactWithMatches(input []byte) ([]byte, []Match) {
 func (e *Engine) placeholderRegex() *regexp.Regexp {
 	e.phOnce.Do(func() {
 		if e.prefix != "" {
-			e.phRe = regexp.MustCompile(regexp.QuoteMeta(e.prefix) + `[A-Za-z0-9_]+_[a-f0-9]{12}(?:_\d+)?(?:__)?`)
+			e.phRe = regexp.MustCompile(regexp.QuoteMeta(e.prefix) + session.PlaceholderBodyPattern)
 		}
 	})
 	return e.phRe

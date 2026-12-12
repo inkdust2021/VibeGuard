@@ -119,6 +119,10 @@ func (m *Manager) LookupReverse(original string) (string, bool) {
 	return placeholder, ok
 }
 
+// PlaceholderBodyPattern matches the category and hash after a placeholder prefix.
+// Prefer the first complete, terminated token so consecutive placeholders stay separate.
+const PlaceholderBodyPattern = `(?:[A-Za-z0-9_]+?_[a-f0-9]{12}(?:_\d+)?__|[A-Za-z0-9_]+_[a-f0-9]{12}(?:_\d+)?)`
+
 // GeneratePlaceholder creates a placeholder for the given original value (does NOT register it).
 // Uses a truncated HMAC-SHA256(key, original) token: stable mapping for the same original, while reducing dictionary-guessing risk.
 func (m *Manager) GeneratePlaceholder(original, category, prefix string) string {

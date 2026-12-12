@@ -46,3 +46,15 @@ func TestTextStreamRestorerDoesNotAliasBuffer(t *testing.T) {
 		t.Fatalf("got %q, want %q", text.String(), "snake_case done")
 	}
 }
+
+func TestTextStreamRestorerHandlesPrefixInCategory(t *testing.T) {
+	s := session.NewManager(time.Hour, 100)
+	defer s.Close()
+	const token = "__VG_CUSTOM_VG_GROUP_0123456789ab__"
+	s.Register(token, "value")
+	r := newTextStreamRestorer(restore.NewEngine(s, "__VG_"))
+	got := r.Feed("__VG_CUSTOM_VG_GROUP_") + r.Feed("0123456789ab__") + r.Flush()
+	if got != "value" {
+		t.Fatalf("restored text = %q", got)
+	}
+}

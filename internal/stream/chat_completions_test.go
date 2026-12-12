@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/inkdust2021/vibeguard/internal/restore"
@@ -15,9 +16,14 @@ const testPlaceholder = "__VG_SECRET_010d9221706c__"
 const testOriginal = "hunter2-FAKE-canary-7Q9xZ"
 
 func chatEngine(t *testing.T) *restore.Engine {
+	return chatEngineWithOriginal(t, testOriginal)
+}
+
+func chatEngineWithOriginal(t *testing.T, original string) *restore.Engine {
 	t.Helper()
 	s := session.NewManager(time.Hour, 100)
-	s.Register(testPlaceholder, testOriginal)
+	t.Cleanup(s.Close)
+	s.Register(testPlaceholder, original)
 	return restore.NewEngine(s, "__VG_")
 }
 
@@ -45,7 +51,10 @@ func collect(t *testing.T, out string) (content, args string) {
 			Created json.Number `json:"created"`
 			Choices []struct {
 				Delta struct {
-					Content   string `json:"content"`
+					Content      string `json:"content"`
+					FunctionCall struct {
+						Arguments string `json:"arguments"`
+					} `json:"function_call"`
 					ToolCalls []struct {
 						Function struct {
 							Arguments string `json:"arguments"`
@@ -62,6 +71,7 @@ func collect(t *testing.T, out string) (content, args string) {
 		}
 		for _, c := range obj.Choices {
 			content += c.Delta.Content
+			args += c.Delta.FunctionCall.Arguments
 			for _, tc := range c.Delta.ToolCalls {
 				args += tc.Function.Arguments
 			}
@@ -72,7 +82,12 @@ func collect(t *testing.T, out string) (content, args string) {
 
 func runStream(t *testing.T, events []string) string {
 	t.Helper()
-	r := NewSSERestoringReader(io.NopCloser(strings.NewReader(strings.Join(events, ""))), chatEngine(t))
+	return readChatStream(t, strings.NewReader(strings.Join(events, "")), chatEngine(t))
+}
+
+func readChatStream(t *testing.T, input io.Reader, eng *restore.Engine) string {
+	t.Helper()
+	r := NewSSERestoringReader(io.NopCloser(input), eng)
 	out, err := io.ReadAll(r)
 	if err != nil {
 		t.Fatal(err)
@@ -114,17 +129,101 @@ func TestChatCompletionsSplitToolArguments(t *testing.T) {
 }
 
 func TestChatCompletionsTailFlushedBeforeFinish(t *testing.T) {
-	// Stream ends right after an ambiguous "_" tail; it must not be lost or reordered after finish.
+	for _, tc := range []struct {
+		name  string
+		delta map[string]any
+	}{
+		{"empty delta", map[string]any{}},
+		{"null delta", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := runStream(t, []string{
+				chunk(t, map[string]any{"content": "snake_"}, nil),
+				chunk(t, tc.delta, "stop"),
+				"data: [DONE]\n\n",
+			})
+			content, _ := collect(t, out)
+			if content != "snake_" {
+				t.Fatalf("content = %q", content)
+			}
+			tail := strings.Index(out, `"content":"_"`)
+			if tail == -1 || tail > strings.Index(out, `"stop"`) {
+				t.Fatalf("tail must precede the finish chunk: %s", out)
+			}
+		})
+	}
+}
+
+func TestChatCompletionsTailInFinishChunk(t *testing.T) {
 	out := runStream(t, []string{
-		chunk(t, map[string]any{"content": "snake_"}, nil),
-		chunk(t, map[string]any{}, "stop"),
+		chunk(t, map[string]any{"content": "snake_"}, "stop"),
 		"data: [DONE]\n\n",
 	})
 	content, _ := collect(t, out)
 	if content != "snake_" {
-		t.Fatalf("content = %q", content)
+		t.Fatalf("content = %q, want snake_", content)
 	}
-	if strings.Index(out, `"snake"`) > strings.Index(out, `"stop"`) {
-		t.Fatalf("tail emitted after finish chunk: %s", out)
+}
+
+func TestChatCompletionsTailAtEOF(t *testing.T) {
+	input := chunk(t, map[string]any{"content": "snake_"}, nil)
+	for _, tc := range []struct {
+		name   string
+		reader io.Reader
+	}{
+		{"EOF on its own", strings.NewReader(input)},
+		{"data and EOF together", iotest.DataErrReader(strings.NewReader(input))},
+		{"DONE sentinel", strings.NewReader(input + "data: [DONE]\n\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := readChatStream(t, tc.reader, chatEngine(t))
+			content, _ := collect(t, out)
+			if content != "snake_" {
+				t.Fatalf("content = %q, want snake_", content)
+			}
+		})
+	}
+}
+
+func TestChatCompletionsLegacyArguments(t *testing.T) {
+	out := runStream(t, []string{
+		chunk(t, map[string]any{"function_call": map[string]any{"name": "lookup", "arguments": `{"value":"` + testPlaceholder[:7]}}, nil),
+		chunk(t, map[string]any{"function_call": map[string]any{"arguments": testPlaceholder[7:] + `","label":"snake_`}}, nil),
+		chunk(t, map[string]any{"function_call": map[string]any{"arguments": `"}`}}, "function_call"),
+		"data: [DONE]\n\n",
+	})
+	_, args := collect(t, out)
+	if args != `{"value":"`+testOriginal+`","label":"snake_"}` || !strings.Contains(out, `"name":"lookup"`) {
+		t.Fatalf("legacy function call = %s", out)
+	}
+}
+
+func TestChatCompletionsAdjacentPlaceholders(t *testing.T) {
+	for split := 1; split <= len(testPlaceholder); split++ {
+		t.Run(testPlaceholder[:split], func(t *testing.T) {
+			out := runStream(t, []string{
+				chunk(t, map[string]any{"content": testPlaceholder + testPlaceholder[:split]}, nil),
+				chunk(t, map[string]any{"content": testPlaceholder[split:]}, "stop"),
+				"data: [DONE]\n\n",
+			})
+			content, _ := collect(t, out)
+			if content != testOriginal+testOriginal {
+				t.Fatalf("content = %q", content)
+			}
+		})
+	}
+}
+
+func TestChatCompletionsEscapesRestoredArguments(t *testing.T) {
+	const original = "a\"b\\c\n"
+	out := readChatStream(t, strings.NewReader(strings.Join([]string{
+		chunk(t, map[string]any{"tool_calls": []any{map[string]any{"index": 0, "function": map[string]any{"arguments": `{"value":"` + testPlaceholder[:7]}}}}, nil),
+		chunk(t, map[string]any{"tool_calls": []any{map[string]any{"index": 0, "function": map[string]any{"arguments": testPlaceholder[7:] + `"}`}}}}, "tool_calls"),
+		"data: [DONE]\n\n",
+	}, "")), chatEngineWithOriginal(t, original))
+	_, args := collect(t, out)
+	var decoded map[string]string
+	if err := json.Unmarshal([]byte(args), &decoded); err != nil || decoded["value"] != original {
+		t.Fatalf("restored arguments = %q, decode error = %v", args, err)
 	}
 }

@@ -15,13 +15,13 @@ import (
 // where restoration matters most: that is how the model "uses" a secret it never saw.
 //
 // Each incrementally streamed string (per choice: content / reasoning, and per tool call: arguments)
-// gets its own textStreamRestorer so channels never mix. Buffered tails are flushed as a synthetic
-// chunk right before the chunk carrying finish_reason, and again before [DONE] / EOF as a fallback.
+// gets its own textStreamRestorer so channels never mix. A tail from the finishing chunk stays
+// with that chunk. Tails from other channels are emitted before finish_reason, [DONE], or EOF.
 
 // chatChannel identifies one incrementally streamed string inside a Chat Completions stream.
 type chatChannel struct {
 	choice int
-	field  string // "content", "reasoning_content", "reasoning", or "tool_calls"
+	field  string // text field, "tool_calls", or "function_call"
 	tool   int    // tool_calls[].index; only meaningful when field == "tool_calls"
 }
 
@@ -35,17 +35,21 @@ type chatStreamState struct {
 
 var chatTextFields = []string{"content", "reasoning_content", "reasoning"}
 
-func (r *SSERestoringReader) chatRestorer(ch chatChannel) *textStreamRestorer {
-	if r.chat == nil {
-		r.chat = &chatStreamState{restorers: map[chatChannel]*textStreamRestorer{}}
-	}
+func (r *SSERestoringReader) restoreChatFragment(ch chatChannel, fragment string, finished bool) string {
 	t, ok := r.chat.restorers[ch]
 	if !ok {
 		t = newTextStreamRestorer(r.restorer)
+		if ch.field == "tool_calls" || ch.field == "function_call" {
+			t.restore = r.restorer.RestoreJSONString
+		}
 		r.chat.restorers[ch] = t
 		r.chat.order = append(r.chat.order, ch)
 	}
-	return t
+	out := t.Feed(fragment)
+	if finished {
+		out += t.Flush()
+	}
+	return out
 }
 
 // decodeJSONObject decodes with UseNumber so integers (created, token counts) round-trip exactly.
@@ -85,16 +89,17 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
 	if !ok {
 		return false
 	}
-	hasDelta := false
+	isChat := false
 	for _, c := range choices {
 		if cm, ok := c.(map[string]any); ok {
-			if _, ok := cm["delta"].(map[string]any); ok {
-				hasDelta = true
+			_, hasDelta := cm["delta"].(map[string]any)
+			if hasDelta || (r.chat != nil && cm["finish_reason"] != nil) {
+				isChat = true
 				break
 			}
 		}
 	}
-	if !hasDelta {
+	if !isChat {
 		return false
 	}
 
@@ -113,17 +118,23 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
 	}
 	r.chat.meta = meta
 
-	var finished []int
 	for pos, c := range choices {
 		cm, ok := c.(map[string]any)
 		if !ok {
 			continue
 		}
 		choiceIdx := intField(cm["index"], pos)
+		finished := cm["finish_reason"] != nil
 		if delta, ok := cm["delta"].(map[string]any); ok {
 			for _, field := range chatTextFields {
 				if s, ok := delta[field].(string); ok && s != "" {
-					delta[field] = r.chatRestorer(chatChannel{choice: choiceIdx, field: field}).Feed(s)
+					delta[field] = r.restoreChatFragment(chatChannel{choice: choiceIdx, field: field}, s, finished)
+				}
+			}
+			if fn, ok := delta["function_call"].(map[string]any); ok {
+				if args, ok := fn["arguments"].(string); ok && args != "" {
+					ch := chatChannel{choice: choiceIdx, field: "function_call"}
+					fn["arguments"] = r.restoreChatFragment(ch, args, finished)
 				}
 			}
 			if tcs, ok := delta["tool_calls"].([]any); ok {
@@ -138,19 +149,14 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
 					}
 					if s, ok := fn["arguments"].(string); ok && s != "" {
 						ch := chatChannel{choice: choiceIdx, field: "tool_calls", tool: intField(tcm["index"], tpos)}
-						fn["arguments"] = r.chatRestorer(ch).Feed(s)
+						fn["arguments"] = r.restoreChatFragment(ch, s, finished)
 					}
 				}
 			}
 		}
-		if fr, ok := cm["finish_reason"]; ok && fr != nil {
-			finished = append(finished, choiceIdx)
+		if finished {
+			r.flushChatChoice(choiceIdx)
 		}
-	}
-
-	// Flush tails of finished choices before the chunk that announces the finish.
-	for _, idx := range finished {
-		r.flushChatChoice(idx, true)
 	}
 
 	ev := &pendingDeltaEvent{
@@ -164,28 +170,27 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
 	return true
 }
 
-// flushChatChoice emits a synthetic chunk with the buffered tails of one choice
-// (filter=false flushes every channel into that choice index).
-func (r *SSERestoringReader) flushChatChoice(choiceIdx int, filter bool) {
-	if r.chat == nil || len(r.chat.order) == 0 {
-		return
-	}
+// flushChatChoice emits a synthetic chunk with any remaining tails for one choice.
+func (r *SSERestoringReader) flushChatChoice(choiceIdx int) {
 	delta := map[string]any{}
 	var toolCalls []any
 	for _, ch := range r.chat.order {
-		if filter && ch.choice != choiceIdx {
+		if ch.choice != choiceIdx {
 			continue
 		}
 		tail := r.chat.restorers[ch].Flush()
 		if tail == "" {
 			continue
 		}
-		if ch.field == "tool_calls" {
+		switch ch.field {
+		case "tool_calls":
 			toolCalls = append(toolCalls, map[string]any{
 				"index":    ch.tool,
 				"function": map[string]any{"arguments": tail},
 			})
-		} else {
+		case "function_call":
+			delta[ch.field] = map[string]any{"arguments": tail}
+		default:
 			delta[ch.field] = tail
 		}
 	}
@@ -218,6 +223,6 @@ func (r *SSERestoringReader) flushChatAll() {
 			continue
 		}
 		seen[ch.choice] = true
-		r.flushChatChoice(ch.choice, true)
+		r.flushChatChoice(ch.choice)
 	}
 }

@@ -20,6 +20,7 @@ type SSERestoringReader struct {
 	buf      bytes.Buffer // accumulated bytes from upstream
 	outBuf   bytes.Buffer // restored bytes ready for downstream
 	readBuf  []byte       // reusable upstream read buffer
+	readErr  error        // returned once buffered output has been read
 
 	// pendingDelta stores the most recent delta event. On stream end, we flush the tail into it
 	// to avoid losing buffered placeholder prefixes (e.g. the stream ends with "__V").
@@ -49,6 +50,10 @@ func (r *SSERestoringReader) Read(p []byte) (int, error) {
 			return r.outBuf.Read(p)
 		}
 
+		if r.readErr != nil {
+			return 0, r.readErr
+		}
+
 		// Read from upstream into internal buffer
 		n, err := r.upstream.Read(r.readBuf)
 		if n > 0 {
@@ -68,27 +73,15 @@ func (r *SSERestoringReader) Read(p []byte) (int, error) {
 			r.handleEvent(event)
 		}
 
-		if r.outBuf.Len() > 0 {
-			return r.outBuf.Read(p)
-		}
-
 		if err != nil {
-			// On EOF/error, flush remaining buffered bytes
+			r.readErr = err
 			r.flushPendingDelta(true)
 			r.flushChatAll()
 			if r.buf.Len() > 0 {
-				remaining := make([]byte, r.buf.Len())
-				copy(remaining, r.buf.Bytes())
+				// Fallback for bytes left without an event delimiter at the end of the stream.
+				r.outBuf.Write(r.restorer.Restore(r.buf.Bytes()))
 				r.buf.Reset()
-
-				// Still do one fallback restore for remaining tail bytes at end of stream.
-				restored := r.restorer.Restore(remaining)
-				r.outBuf.Write(restored)
-				if r.outBuf.Len() > 0 {
-					return r.outBuf.Read(p)
-				}
 			}
-			return 0, err
 		}
 	}
 }
@@ -140,12 +133,13 @@ func (e *pendingDeltaEvent) emit(extra string) []byte {
 }
 
 type textStreamRestorer struct {
-	eng *restore.Engine
-	buf []byte
+	eng     *restore.Engine
+	restore func([]byte) []byte
+	buf     []byte
 }
 
 func newTextStreamRestorer(eng *restore.Engine) *textStreamRestorer {
-	return &textStreamRestorer{eng: eng}
+	return &textStreamRestorer{eng: eng, restore: eng.Restore}
 }
 
 func (t *textStreamRestorer) Feed(fragment string) string {
@@ -161,7 +155,7 @@ func (t *textStreamRestorer) Feed(fragment string) string {
 
 	// Copy out before compacting: Restore returns its input slice unchanged when nothing matched,
 	// so `out` may alias t.buf and would be overwritten by the compaction below.
-	out := string(t.eng.Restore(t.buf[:cut]))
+	out := string(t.restore(t.buf[:cut]))
 	// Keep the tail (placeholder prefix or incomplete placeholder) and wait for the next fragment.
 	t.buf = append(t.buf[:0], t.buf[cut:]...)
 	return out
@@ -171,7 +165,7 @@ func (t *textStreamRestorer) Flush() string {
 	if len(t.buf) == 0 {
 		return ""
 	}
-	out := t.eng.Restore(t.buf)
+	out := t.restore(t.buf)
 	t.buf = t.buf[:0]
 	return string(out)
 }
@@ -190,101 +184,49 @@ func safeEmitCut(data []byte, eng *restore.Engine) int {
 	if len(prefixBare) == 0 {
 		prefixBare = prefixFull
 	}
-	leadingUnderscores := len(prefixFullStr) - len(prefixBareStr)
-	if leadingUnderscores < 0 {
-		leadingUnderscores = 0
+	start := bytes.LastIndex(data, prefixFull)
+	if !bytes.Equal(prefixBare, prefixFull) {
+		// The bare form needs the same boundary as the restore engine. An
+		// underscore before the bare prefix can be part of a category name.
+		for search := data; ; {
+			bare := bytes.LastIndex(search, prefixBare)
+			if bare <= start {
+				break
+			}
+			if bare == 0 || search[bare-1] != '_' {
+				start = bare
+				break
+			}
+			search = search[:bare]
+		}
 	}
 
-	// 1) Handle "full prefix exists but the placeholder has not fully arrived yet":
-	// keep bytes from the last prefix to the end.
-	//
-	// Important: placeholders may end with "__", and the prefix also starts with "_".
-	// Naively keeping a suffix can misread the ending "__" as the start of the next prefix,
-	// splitting a complete placeholder and breaking restoration.
-	// Prefer detecting whether the last prefix already forms a complete placeholder at EOF; if so, we can emit all bytes.
-	lastBare := bytes.LastIndex(data, prefixBare)
-	if lastBare != -1 {
-		start := lastBare
-		// If the bare prefix is preceded by the prefix's leading underscores, rewind to the full prefix
-		// to avoid splitting "__" across emissions.
-		if leadingUnderscores > 0 && lastBare >= leadingUnderscores {
-			all := true
-			for i := lastBare - leadingUnderscores; i < lastBare; i++ {
-				if data[i] != '_' {
-					all = false
-					break
-				}
-			}
-			if all {
-				start = lastBare - leadingUnderscores
-			}
-		}
-
+	// A complete token owns its trailing "__". Only look for a partial
+	// prefix in the bytes after that token.
+	const maxTail = 512
+	tailStart := 0
+	if start >= 0 {
 		end, ok := eng.MatchAt(data, start)
 		if ok {
-			// Note: to handle cases where models drop the trailing "__", the engine allows the "__" suffix to be optional.
-			// In streaming scenarios, however, "__" can be split into the next chunk; if we restore too early,
-			// the later "__" will remain as plain text (appearing as extra "__" after the restored text).
-			//
-			// So if the matched placeholder is exactly at the buffer end and this chunk does not include "__",
-			// keep it and wait for the next chunk.
-			token := data[start:end]
-			hasSuffix := bytes.HasSuffix(token, []byte("__"))
-			const maxTail = 512
-
-			if end == len(data) {
-				if !hasSuffix && len(data)-start <= maxTail {
-					return start
-				}
-				return len(data)
-			}
-
-			// end < len(data): there is more data. If the remainder contains only "_" (common when "__" is split),
-			// keep it as well.
-			if !hasSuffix && len(data)-start <= maxTail {
-				rem := data[end:]
-				if len(rem) > 0 && len(rem) <= 2 {
-					onlyUnderscore := true
-					for _, b := range rem {
-						if b != '_' {
-							onlyUnderscore = false
-							break
-						}
-					}
-					if onlyUnderscore {
-						return start
-					}
-				}
-			}
-
-			// The trailing placeholder is complete (and there is more data): safe to emit all bytes.
-			return len(data)
-		}
-		if !ok {
-			// Max tail length: avoid infinite buffering when "__VG_" appears in normal text.
-			const maxTail = 512
-			if len(data)-start <= maxTail {
+			remainder := data[end:]
+			hasSuffix := bytes.HasSuffix(data[start:end], []byte("__"))
+			if !hasSuffix && len(data)-start <= maxTail && len(remainder) <= 2 && len(bytes.Trim(remainder, "_")) == 0 {
+				// The engine accepts a missing suffix, but the next chunk may complete it.
 				return start
 			}
+			tailStart = end
+		} else if len(data)-start <= maxTail {
+			return start
 		}
 	}
 
-	// 2) Handle "prefix split at the end": keep the longest suffix (at most len(prefix)-1).
-	partial := suffixPrefixLen(data, prefixFull)
+	// A complete placeholder can be followed by the start of another token.
+	tail := data[tailStart:]
+	partial := suffixPrefixLen(tail, prefixFull)
 	if !bytes.Equal(prefixBare, prefixFull) {
-		if p := suffixPrefixLen(data, prefixBare); p > partial {
-			partial = p
-		}
+		partial = max(partial, suffixPrefixLen(tail, prefixBare))
 	}
-	cut := len(data) - partial
-
-	if cut < 0 {
-		return 0
-	}
-	if cut > len(data) {
-		return len(data)
-	}
-	return cut
+	return len(data) - partial
 }
 
 func suffixPrefixLen(data, prefix []byte) int {
