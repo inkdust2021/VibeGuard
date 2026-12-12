@@ -9,18 +9,22 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"regexp"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
 // Manager handles session mapping state
 type Manager struct {
-	forward            map[string]string // placeholder -> original
-	reverse            map[string]string // original -> placeholder
+	forward            map[string]string   // placeholder -> original
+	reverse            map[string][]string // original -> live placeholders
 	mu                 sync.RWMutex
 	ttl                time.Duration
 	maxSize            int
+	maxPlaceholderLen  int
 	created            map[string]time.Time // placeholder -> creation time
 	stopChan           chan struct{}
 	wal                *WAL
@@ -50,7 +54,7 @@ func NewManager(ttl time.Duration, maxSize int) *Manager {
 
 	m := &Manager{
 		forward:      make(map[string]string),
-		reverse:      make(map[string]string),
+		reverse:      make(map[string][]string),
 		created:      make(map[string]time.Time),
 		ttl:          ttl,
 		maxSize:      maxSize,
@@ -77,8 +81,7 @@ func (m *Manager) register(placeholder, original string, createdAt time.Time, ap
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Check if already exists
-	if _, exists := m.reverse[original]; exists {
+	if _, exists := m.forward[placeholder]; exists {
 		return
 	}
 
@@ -88,8 +91,9 @@ func (m *Manager) register(placeholder, original string, createdAt time.Time, ap
 	}
 
 	m.forward[placeholder] = original
-	m.reverse[original] = placeholder
+	m.reverse[original] = append(m.reverse[original], placeholder)
 	m.created[placeholder] = createdAt
+	m.maxPlaceholderLen = max(m.maxPlaceholderLen, len(placeholder))
 	wal := m.wal
 
 	if appendToWAL && wal != nil {
@@ -111,17 +115,25 @@ func (m *Manager) Lookup(placeholder string) (string, bool) {
 	return original, ok
 }
 
-// LookupReverse returns the placeholder for an original value
-func (m *Manager) LookupReverse(original string) (string, bool) {
+// LookupReverse returns a live placeholder the current prefix can restore.
+func (m *Manager) LookupReverse(original, prefix string) (string, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	placeholder, ok := m.reverse[original]
-	return placeholder, ok
+	aliases := m.reverse[original]
+	for _, placeholder := range slices.Backward(aliases) {
+		body, ok := strings.CutPrefix(placeholder, prefix)
+		if ok && placeholderBodyRE.MatchString(body) {
+			return placeholder, true
+		}
+	}
+	return "", false
 }
 
 // PlaceholderBodyPattern matches the category and hash after a placeholder prefix.
 // Prefer the first complete, terminated token so consecutive placeholders stay separate.
 const PlaceholderBodyPattern = `(?:[A-Za-z0-9_]+?_[a-f0-9]{12}(?:_\d+)?__|[A-Za-z0-9_]+_[a-f0-9]{12}(?:_\d+)?)`
+
+var placeholderBodyRE = regexp.MustCompile("^" + PlaceholderBodyPattern + "$")
 
 // GeneratePlaceholder creates a placeholder for the given original value (does NOT register it).
 // Uses a truncated HMAC-SHA256(key, original) token: stable mapping for the same original, while reducing dictionary-guessing risk.
@@ -197,13 +209,21 @@ func (m *Manager) Size() int {
 	return len(m.forward)
 }
 
+// MaxPlaceholderLen returns an upper bound on the byte length of a registered placeholder.
+func (m *Manager) MaxPlaceholderLen() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.maxPlaceholderLen
+}
+
 // Clear removes all mappings
 func (m *Manager) Clear() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.forward = make(map[string]string)
-	m.reverse = make(map[string]string)
+	m.reverse = make(map[string][]string)
 	m.created = make(map[string]time.Time)
+	m.maxPlaceholderLen = 0
 	wal := m.wal
 
 	if wal != nil {
@@ -347,10 +367,7 @@ func (m *Manager) cleanup() {
 
 	for placeholder, createdAt := range m.created {
 		if now.Sub(createdAt) > m.ttl {
-			original := m.forward[placeholder]
-			delete(m.forward, placeholder)
-			delete(m.reverse, original)
-			delete(m.created, placeholder)
+			m.removeMappingLocked(placeholder)
 			expired++
 		}
 	}
@@ -378,10 +395,19 @@ func (m *Manager) evictOldestLocked() {
 	}
 
 	if oldestPlaceholder != "" {
-		original := m.forward[oldestPlaceholder]
-		delete(m.forward, oldestPlaceholder)
-		delete(m.reverse, original)
-		delete(m.created, oldestPlaceholder)
+		m.removeMappingLocked(oldestPlaceholder)
 		slog.Debug("Evicted oldest mapping", "placeholder", oldestPlaceholder)
+	}
+}
+
+func (m *Manager) removeMappingLocked(placeholder string) {
+	original := m.forward[placeholder]
+	delete(m.forward, placeholder)
+	delete(m.created, placeholder)
+	aliases := slices.DeleteFunc(m.reverse[original], func(alias string) bool { return alias == placeholder })
+	if len(aliases) == 0 {
+		delete(m.reverse, original)
+	} else {
+		m.reverse[original] = aliases
 	}
 }

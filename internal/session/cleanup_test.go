@@ -256,3 +256,38 @@ func TestWALPartialRestoreReportsIntegrityError(t *testing.T) {
 		})
 	}
 }
+
+func TestWALKeepsLiveMappingsAcrossPlaceholderPrefixes(t *testing.T) {
+	w := cleanupWAL(t)
+	const old = "__VG_PATH_02468ace1234__"
+	const current = "__NEXT_PATH_02468ace1234__"
+	const original = "synthetic repeated filename"
+	manager := NewManager(time.Hour, 2)
+	defer manager.Close()
+	manager.AttachWAL(w)
+	manager.register(old, original, time.Now().Add(-time.Minute), true)
+	manager.Register(current, original)
+	if err := manager.CompactWAL(); err != nil {
+		t.Fatal(err)
+	}
+	restored := NewManager(time.Hour, 2)
+	defer restored.Close()
+	if err := w.RestoreInto(restored); err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{old, current} {
+		if got, ok := restored.Lookup(token); !ok || got != original {
+			t.Fatalf("mapping %q was lost across WAL compaction and restore", token)
+		}
+	}
+	restored.Register("__NEXT_PATH_02468ace1235__", "another synthetic filename")
+	if _, ok := restored.Lookup(old); ok {
+		t.Fatal("oldest mapping was not evicted")
+	}
+	if got, ok := restored.Lookup(current); !ok || got != original {
+		t.Fatal("evicting the oldest prefix removed the live mapping")
+	}
+	if got, ok := restored.LookupReverse(original, "__NEXT_"); !ok || got != current {
+		t.Fatal("evicting the oldest prefix removed the live reverse mapping")
+	}
+}

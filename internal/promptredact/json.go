@@ -153,51 +153,46 @@ func redactJSONMessageItem(redactEng redact.Redactor, v any) (out any, matches [
 	case string:
 		return redactPromptJSONStringValue(redactEng, vv)
 	case map[string]any:
+		type field struct {
+			name   string
+			redact func(redact.Redactor, any) (any, []redact.Match, bool, error)
+		}
+		fields := []field{
+			{"content", redactJSONMessageContent},
+			{"parts", redactJSONTextParts},
+			{"text", redactJSONStringLike},
+			{"tool_calls", redactChatToolCalls},
+			{"function_call", redactFunctionCall},
+		}
+		switch vv["type"] {
+		case "function_call_output", "custom_tool_call_output":
+			fields = append(fields, field{"output", redactJSONMessageContent})
+		case "function_call":
+			name, _ := vv["name"].(string)
+			fields = append(fields, field{"arguments", func(eng redact.Redactor, args any) (any, []redact.Match, bool, error) {
+				return redactSerializedToolArguments(eng, args, name)
+			}})
+		case "custom_tool_call":
+			fields = append(fields, field{"input", redactJSONStringLike})
+		}
+
 		anyChanged := false
 		var all []redact.Match
-
-		if c, ok := vv["content"]; ok {
-			nc, ms, ch, err := redactJSONMessageContent(redactEng, c)
+		for _, field := range fields {
+			value, ok := vv[field.name]
+			if !ok {
+				continue
+			}
+			nv, ms, changed, err := field.redact(redactEng, value)
 			if err != nil {
 				return v, nil, false, err
 			}
-			if ch {
-				vv["content"] = nc
+			if changed {
+				vv[field.name] = nv
 				anyChanged = true
 			}
-			if len(ms) > 0 {
-				all = append(all, ms...)
-			}
+			all = append(all, ms...)
 		}
-
-		if p, ok := vv["parts"]; ok {
-			np, ms, ch, err := redactJSONTextParts(redactEng, p)
-			if err != nil {
-				return v, nil, false, err
-			}
-			if ch {
-				vv["parts"] = np
-				anyChanged = true
-			}
-			if len(ms) > 0 {
-				all = append(all, ms...)
-			}
-		}
-
-		if t, ok := vv["text"]; ok {
-			nt, ms, ch, err := redactJSONStringLike(redactEng, t)
-			if err != nil {
-				return v, nil, false, err
-			}
-			if ch {
-				vv["text"] = nt
-				anyChanged = true
-			}
-			if len(ms) > 0 {
-				all = append(all, ms...)
-			}
-		}
-
 		return vv, all, anyChanged, nil
 	default:
 		return v, nil, false, nil
@@ -246,6 +241,23 @@ func redactJSONTextPart(redactEng redact.Redactor, v any) (out any, matches []re
 	case string:
 		return redactPromptJSONStringValue(redactEng, vv)
 	case map[string]any:
+		switch vv["type"] {
+		case "tool_result":
+			if content, ok := vv["content"]; ok {
+				nv, ms, changed, err := redactJSONMessageContent(redactEng, content)
+				if changed {
+					vv["content"] = nv
+				}
+				return vv, ms, changed, err
+			}
+		case "tool_use":
+			name, _ := vv["name"].(string)
+			nv, ms := redactToolInput(redactEng, vv["input"], name)
+			if len(ms) > 0 {
+				vv["input"] = nv
+				return vv, ms, true, nil
+			}
+		}
 		if t, ok := vv["text"]; ok {
 			if ts, ok := t.(string); ok && isSystemReminderText(ts) {
 				return vv, nil, false, nil

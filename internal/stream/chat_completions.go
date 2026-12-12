@@ -1,9 +1,6 @@
 package stream
 
-import (
-	"bytes"
-	"encoding/json"
-)
+import "encoding/json"
 
 // Chat Completions streaming support.
 //
@@ -26,45 +23,44 @@ type chatChannel struct {
 }
 
 type chatStreamState struct {
-	restorers map[chatChannel]*textStreamRestorer
+	restorers map[chatChannel]deltaRestorer
 	order     []chatChannel
 	meta      map[string]any // id/object/created/model copied into synthetic flush chunks
 	lineSep   []byte
 	eventSep  []byte
 }
 
-var chatTextFields = []string{"content", "reasoning_content", "reasoning"}
+var chatTextFields = []string{"content", "reasoning_content", "reasoning", "refusal"}
 
-func (r *SSERestoringReader) restoreChatFragment(ch chatChannel, fragment string, finished bool) string {
-	t, ok := r.chat.restorers[ch]
-	if !ok {
-		t = newTextStreamRestorer(r.restorer)
-		if ch.field == "tool_calls" || ch.field == "function_call" {
-			t.restore = r.restorer.RestoreJSONString
+func (r *SSERestoringReader) chatRestorer(ch chatChannel, tool bool) deltaRestorer {
+	t := r.chat.restorers[ch]
+	if t == nil {
+		if tool {
+			t = newToolArgumentRestorer(r.restorer)
+		} else {
+			t = newTextStreamRestorer(r.restorer)
 		}
 		r.chat.restorers[ch] = t
 		r.chat.order = append(r.chat.order, ch)
 	}
-	out := t.Feed(fragment)
-	if finished {
-		out += t.Flush()
-	}
-	return out
+	return t
 }
 
-// decodeJSONObject decodes with UseNumber so integers (created, token counts) round-trip exactly.
-func decodeJSONObject(data []byte) (map[string]any, bool) {
-	dataTrim := bytes.TrimSpace(data)
-	if len(dataTrim) == 0 || dataTrim[0] != '{' {
-		return nil, false
+func (r *SSERestoringReader) restoreChatCall(ch chatChannel, fn map[string]any, finished bool) {
+	name, _ := fn["name"].(string)
+	args, hasArgs := fn["arguments"].(string)
+	if name == "" && (!hasArgs || args == "") {
+		return
 	}
-	dec := json.NewDecoder(bytes.NewReader(dataTrim))
-	dec.UseNumber()
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil {
-		return nil, false
+	state := r.chatRestorer(ch, true).(*toolArgumentRestorer)
+	state.addName(name)
+	if hasArgs {
+		out := state.Feed(args)
+		if finished {
+			out += state.Flush()
+		}
+		fn["arguments"] = out
 	}
-	return obj, true
 }
 
 func intField(v any, fallback int) int {
@@ -80,11 +76,7 @@ func intField(v any, fallback int) int {
 }
 
 // handleChatChunk processes a Chat Completions chunk. It returns false when the event is not one.
-func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
-	obj, ok := decodeJSONObject(parsed.data)
-	if !ok {
-		return false
-	}
+func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent, obj map[string]any) bool {
 	choices, ok := obj["choices"].([]any)
 	if !ok {
 		return false
@@ -104,10 +96,10 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
 	}
 
 	// Never interleave with the generic one-event-delay delta path.
-	r.flushPendingDelta(true)
+	r.flushPendingDelta(r.pendingTextDelta())
 
 	if r.chat == nil {
-		r.chat = &chatStreamState{restorers: map[chatChannel]*textStreamRestorer{}}
+		r.chat = &chatStreamState{restorers: map[chatChannel]deltaRestorer{}}
 	}
 	r.chat.lineSep, r.chat.eventSep = parsed.lineSep, parsed.eventSep
 	meta := map[string]any{}
@@ -128,14 +120,16 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
 		if delta, ok := cm["delta"].(map[string]any); ok {
 			for _, field := range chatTextFields {
 				if s, ok := delta[field].(string); ok && s != "" {
-					delta[field] = r.restoreChatFragment(chatChannel{choice: choiceIdx, field: field}, s, finished)
+					state := r.chatRestorer(chatChannel{choice: choiceIdx, field: field}, false)
+					out := state.Feed(s)
+					if finished {
+						out += state.Flush()
+					}
+					delta[field] = out
 				}
 			}
 			if fn, ok := delta["function_call"].(map[string]any); ok {
-				if args, ok := fn["arguments"].(string); ok && args != "" {
-					ch := chatChannel{choice: choiceIdx, field: "function_call"}
-					fn["arguments"] = r.restoreChatFragment(ch, args, finished)
-				}
+				r.restoreChatCall(chatChannel{choice: choiceIdx, field: "function_call"}, fn, finished)
 			}
 			if tcs, ok := delta["tool_calls"].([]any); ok {
 				for tpos, tc := range tcs {
@@ -147,10 +141,8 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
 					if !ok {
 						continue
 					}
-					if s, ok := fn["arguments"].(string); ok && s != "" {
-						ch := chatChannel{choice: choiceIdx, field: "tool_calls", tool: intField(tcm["index"], tpos)}
-						fn["arguments"] = r.restoreChatFragment(ch, s, finished)
-					}
+					ch := chatChannel{choice: choiceIdx, field: "tool_calls", tool: intField(tcm["index"], tpos)}
+					r.restoreChatCall(ch, fn, finished)
 				}
 			}
 		}
@@ -159,14 +151,7 @@ func (r *SSERestoringReader) handleChatChunk(parsed parsedEvent) bool {
 		}
 	}
 
-	ev := &pendingDeltaEvent{
-		lineSep:  parsed.lineSep,
-		eventSep: parsed.eventSep,
-		before:   parsed.before,
-		after:    parsed.after,
-		obj:      obj,
-	}
-	r.outBuf.Write(ev.emit(""))
+	r.outBuf.Write(parsed.withObject(obj).emit(""))
 	return true
 }
 

@@ -2,9 +2,11 @@ package stream
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/inkdust2021/vibeguard/internal/restore"
@@ -56,5 +58,40 @@ func TestTextStreamRestorerHandlesPrefixInCategory(t *testing.T) {
 	got := r.Feed("__VG_CUSTOM_VG_GROUP_") + r.Feed("0123456789ab__") + r.Flush()
 	if got != "value" {
 		t.Fatalf("restored text = %q", got)
+	}
+}
+
+func BenchmarkSSEEventFragmentation(b *testing.B) {
+	for _, size := range []int{32 << 10, 128 << 10, 512 << 10} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			const prefix = "data: "
+			input := prefix + strings.Repeat("x", size) + "\r\n\r\n"
+			s := session.NewManager(time.Hour, 100)
+			b.Cleanup(s.Close)
+			eng := restore.NewEngine(s, "__VG_")
+			b.SetBytes(int64(len(input)))
+			for i := 0; i < b.N; i++ {
+				upstream := io.NopCloser(iotest.OneByteReader(strings.NewReader(input)))
+				if _, err := io.Copy(io.Discard, NewSSERestoringReader(upstream, eng)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestSSEWithInitialUTF8BOM(t *testing.T) {
+	const original = `path "quoted" \ value`
+	event := chunk(t, map[string]any{"content": testPlaceholder}, nil)
+	for _, lineEnding := range []string{"\n", "\r\n", "\r"} {
+		t.Run(fmt.Sprintf("%q", lineEnding), func(t *testing.T) {
+			wire := "\ufeff" + strings.ReplaceAll(event+"data: [DONE]\n\n", "\n", lineEnding)
+			out := readChatStream(t, iotest.OneByteReader(strings.NewReader(wire)), chatEngineWithOriginal(t, original))
+			normalized := strings.ReplaceAll(strings.ReplaceAll(out, "\r\n", "\n"), "\r", "\n")
+			content, _ := collect(t, strings.TrimPrefix(normalized, "\ufeff"))
+			if content != original {
+				t.Fatalf("content = %q, want %q", content, original)
+			}
+		})
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/inkdust2021/vibeguard/internal/promptredact"
 	"github.com/inkdust2021/vibeguard/internal/redact"
 	"github.com/inkdust2021/vibeguard/internal/restore"
+	"github.com/inkdust2021/vibeguard/internal/stream"
 )
 
 const (
@@ -38,14 +39,13 @@ type TransformConn struct {
 }
 
 func NewTransformConn(conn io.ReadWriteCloser, redactor redact.Redactor, restorer *restore.Engine) *TransformConn {
+	var restoreMessage readTransformFn
+	if restorer != nil {
+		restoreMessage = stream.NewResponsesMessageRestorer(restorer).Restore
+	}
 	return &TransformConn{
-		conn: conn,
-		readState: newFrameTransformer(false, func(payload []byte) []byte {
-			if restorer == nil {
-				return append([]byte(nil), payload...)
-			}
-			return restorer.Restore(payload)
-		}),
+		conn:      conn,
+		readState: newFrameTransformer(false, restoreMessage),
 		writeState: newFrameTransformer(true, func(payload []byte) []byte {
 			if redactor == nil {
 				return append([]byte(nil), payload...)
@@ -69,7 +69,7 @@ func (c *TransformConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	return c.readState.ReadFrom(c.conn, p)
+	return c.readState.read(c.conn, p)
 }
 
 func (c *TransformConn) Write(p []byte) (int, error) {
@@ -114,7 +114,7 @@ func newFrameTransformer(maskOutput bool, transform readTransformFn) *frameTrans
 	}
 }
 
-func (t *frameTransformer) ReadFrom(src io.Reader, p []byte) (int, error) {
+func (t *frameTransformer) read(src io.Reader, p []byte) (int, error) {
 	for {
 		if t.outBuf.Len() > 0 {
 			return t.outBuf.Read(p)

@@ -8,6 +8,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/inkdust2021/vibeguard/internal/redact"
 	"github.com/inkdust2021/vibeguard/internal/restore"
 	"github.com/inkdust2021/vibeguard/internal/session"
 )
@@ -225,5 +226,51 @@ func TestChatCompletionsEscapesRestoredArguments(t *testing.T) {
 	var decoded map[string]string
 	if err := json.Unmarshal([]byte(args), &decoded); err != nil || decoded["value"] != original {
 		t.Fatalf("restored arguments = %q, decode error = %v", args, err)
+	}
+}
+
+func TestChatCompletionsRestoresRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fragments []string
+	}{
+		{"full placeholder", []string{"Notice " + testPlaceholder}},
+		{"split placeholder", []string{"Notice " + testPlaceholder[:7], testPlaceholder[7:]}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []string
+			for i, fragment := range tc.fragments {
+				var finish any
+				if i == len(tc.fragments)-1 {
+					finish = "stop"
+				}
+				events = append(events, chunk(t, map[string]any{"refusal": fragment}, finish))
+			}
+			out := runStream(t, append(events, "data: [DONE]\n\n"))
+			if !strings.Contains(out, testOriginal) || strings.Contains(out, "__VG_") {
+				t.Fatalf("refusal was not restored: %q", out)
+			}
+		})
+	}
+}
+
+func TestChatCompletionsRestoresLongPlaceholders(t *testing.T) {
+	s := session.NewManager(time.Hour, 100)
+	t.Cleanup(s.Close)
+	e := redact.NewEngine(s, "__VG_")
+	e.AddKeyword(testOriginal, strings.Repeat("X", 520))
+	token, matches := e.RedactWithMatches([]byte(testOriginal))
+	if len(matches) != 1 || len(token) <= 513 {
+		t.Fatalf("expected a long placeholder, got %d matches and %d bytes", len(matches), len(token))
+	}
+
+	for _, cut := range []int{513, len(token) - 1} {
+		input := chunk(t, map[string]any{"content": string(token[:cut])}, nil) +
+			chunk(t, map[string]any{"content": string(token[cut:])}, "stop") + "data: [DONE]\n\n"
+		out := readChatStream(t, strings.NewReader(input), restore.NewEngine(s, "__VG_"))
+		got, _ := collect(t, out)
+		if got != testOriginal {
+			t.Fatalf("placeholder split at %d was not restored", cut)
+		}
 	}
 }

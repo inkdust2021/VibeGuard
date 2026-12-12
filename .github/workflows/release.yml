@@ -70,9 +70,9 @@ jobs:
           go build -trimpath -buildvcs=false "${build_tags[@]}" -ldflags "${ldflags}" -o "${bin}" ./cmd/vibeguard
 
           if [[ "${GOOS}" == "windows" ]]; then
-            zip -9 "vibeguard_windows_${GOARCH}${suffix}.zip" "${bin}"
+            zip -9 "vibeguard_windows_${GOARCH}${suffix}.zip" "${bin}" THIRD_PARTY_NOTICES
           else
-            tar -czf "vibeguard_${GOOS}_${GOARCH}${suffix}.tar.gz" "${bin}"
+            tar -czf "vibeguard_${GOOS}_${GOARCH}${suffix}.tar.gz" "${bin}" THIRD_PARTY_NOTICES
           fi
 
       - name: 上传构建产物

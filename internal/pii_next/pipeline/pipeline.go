@@ -174,7 +174,7 @@ func (p *Pipeline) RedactWithMatches(input []byte) ([]byte, []redact.Match) {
 	for _, m := range selected {
 		original := string(input[m.Start:m.End])
 
-		placeholder, ok := p.sess.LookupReverse(original)
+		placeholder, ok := p.sess.LookupReverse(original, p.prefix)
 		if !ok {
 			placeholder = p.sess.GeneratePlaceholder(original, m.Category, p.prefix)
 			p.sess.Register(placeholder, original)
