@@ -3,6 +3,7 @@ package stream
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -108,6 +109,57 @@ func TestJSONRestoringReaderPreservesDocumentSeparatorsAndBound(t *testing.T) {
 			want := separator + restored + separator + restored + separator + large + "\n"
 			if string(out) != want {
 				t.Fatalf("output = %q, want %q", out, want)
+			}
+		})
+	}
+}
+
+func TestJSONRestoringReaderPreservesTransportError(t *testing.T) {
+	doc := `{"text":"` + testPlaceholder + `"}`
+	restored := `{"text":"` + testOriginal + `"}`
+	for _, tc := range []struct {
+		name, input, want string
+		limit             int64
+	}{
+		{"complete", doc, restored, 1024},
+		{"multiple", doc + "\n" + doc, restored + "\n" + restored, 1024},
+		{"truncated", doc[:len(doc)-1], doc[:len(doc)-1], 1024},
+		{"invalid suffix", doc + "\n{!}", restored + "\n{!}", 1024},
+		{"oversized", doc, doc, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &finalReadError{Reader: strings.NewReader(tc.input)}
+			reader := NewJSONRestoringReader(io.NopCloser(upstream), chatEngine(t), tc.limit, false)
+			out, err := io.ReadAll(reader)
+			if string(out) != tc.want || err != errInterruptedResponse {
+				t.Fatalf("read = %q, %v; want %q, %v", out, err, tc.want, errInterruptedResponse)
+			}
+		})
+	}
+}
+
+var errInterruptedResponse = errors.New("synthetic transport interruption")
+
+type finalReadError struct {
+	*strings.Reader
+}
+
+func (r *finalReadError) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 && r.Len() == 0 {
+		return n, errInterruptedResponse
+	}
+	return n, err
+}
+
+func TestJSONToolInputCanUseProtocolTypeNamesAsData(t *testing.T) {
+	engine := chatEngineWithOriginal(t, toolArgumentOriginal)
+	for _, kind := range []string{"tool_use", "function_call", "function"} {
+		t.Run(kind, func(t *testing.T) {
+			body := `{"type":"tool_use","name":"read","input":{"type":"` + kind + `","path":"` + testPlaceholder + `"}}`
+			want := `{"type":"tool_use","name":"read","input":{"type":"` + kind + `","path":` + quoteTestJSON(t, toolArgumentOriginal) + `}}`
+			if got := engine.RestoreJSONBody([]byte(body)); !json.Valid(got) || !bytes.Contains(got, []byte(`"path":`+quoteTestJSON(t, toolArgumentOriginal))) {
+				t.Fatalf("body = %s, expected the same values as %s", got, want)
 			}
 		})
 	}

@@ -15,7 +15,7 @@ func (e *Engine) RestoreJSONBody(body []byte) []byte {
 	if err := dec.Decode(&obj); err != nil || len(bytes.TrimSpace(body[dec.InputOffset():])) != 0 {
 		return body
 	}
-	obj, changed := e.restoreJSONValue(obj)
+	obj, changed := e.restoreJSONValue(obj, false)
 	if !changed {
 		return body
 	}
@@ -26,7 +26,7 @@ func (e *Engine) RestoreJSONBody(body []byte) []byte {
 	return result
 }
 
-func (e *Engine) restoreJSONValue(value any) (any, bool) {
+func (e *Engine) restoreJSONValue(value any, toolInput bool) (any, bool) {
 	changed := false
 	switch v := value.(type) {
 	case string:
@@ -34,31 +34,34 @@ func (e *Engine) restoreJSONValue(value any) (any, bool) {
 		return out, out != v
 	case []any:
 		for i, item := range v {
-			next, ch := e.restoreJSONValue(item)
+			next, ch := e.restoreJSONValue(item, toolInput)
 			v[i] = next
 			changed = changed || ch
 		}
 	case map[string]any:
-		switch v["type"] {
-		case "tool_use":
-			return v, e.restoreToolInput(v)
-		case "function_call":
-			return v, e.restoreFunctionArguments(v)
-		case "function":
-			if call, ok := v["function"].(map[string]any); ok {
-				return v, e.restoreFunctionArguments(call)
+		// Tool input can have arbitrary keys, including protocol field names.
+		if !toolInput {
+			switch v["type"] {
+			case "tool_use":
+				return v, e.restoreToolInput(v)
+			case "function_call":
+				return v, e.restoreFunctionArguments(v)
+			case "function":
+				if call, ok := v["function"].(map[string]any); ok {
+					return v, e.restoreFunctionArguments(call)
+				}
 			}
 		}
 
 		for key, item := range v {
-			if key == "function_call" && v["role"] == "assistant" {
+			if !toolInput && key == "function_call" && v["role"] == "assistant" {
 				if call, ok := item.(map[string]any); ok {
 					ch := e.restoreFunctionArguments(call)
 					changed = changed || ch
 					continue
 				}
 			}
-			next, ch := e.restoreJSONValue(item)
+			next, ch := e.restoreJSONValue(item, toolInput)
 			v[key] = next
 			changed = changed || ch
 		}
@@ -107,7 +110,7 @@ func (e *Engine) RestoreToolArguments(args, name string) string {
 func (e *Engine) RestoreToolInput(input any, name string) (any, bool) {
 	obj, ok := input.(map[string]any)
 	if !ok || !IsBashTool(name) {
-		return e.restoreJSONValue(input)
+		return e.restoreJSONValue(input, true)
 	}
 
 	changed := false
@@ -118,7 +121,7 @@ func (e *Engine) RestoreToolInput(input any, name string) (any, bool) {
 			changed = changed || out != command
 			continue
 		}
-		next, ch := e.restoreJSONValue(value)
+		next, ch := e.restoreJSONValue(value, true)
 		obj[key] = next
 		changed = changed || ch
 	}

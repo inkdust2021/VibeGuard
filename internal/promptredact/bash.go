@@ -17,35 +17,34 @@ func redactBashCommand(redactEng redact.Redactor, command string) ([]byte, []red
 		return redactEng.RedactWithMatches([]byte(command))
 	}
 
-	var words []*syntax.Word
+	var literals []bashLiteral
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch n := node.(type) {
 		case *syntax.CallExpr:
-			words = append(words, n.Args...)
-		case *syntax.Assign:
-			if n.Value != nil {
-				words = append(words, n.Value)
+			for _, word := range n.Args {
+				literals = collectBashLiterals(literals, word)
 			}
+		case *syntax.Assign:
+			literals = collectBashLiterals(literals, n.Value)
 		case *syntax.Redirect:
 			if n.Op == syntax.Hdoc || n.Op == syntax.DashHdoc {
 				return false
 			}
-			words = append(words, n.Word)
+			literals = collectBashLiterals(literals, n.Word)
 		}
 		return true
 	})
-	sort.Slice(words, func(i, j int) bool { return words[i].Pos().Offset() < words[j].Pos().Offset() })
+	sort.Slice(literals, func(i, j int) bool { return literals[i].start < literals[j].start })
 
 	var matches []redact.Match
 	var out strings.Builder
 	last := 0
-	for _, word := range words {
-		start, end := int(word.Pos().Offset()), int(word.End().Offset())
-		if start < last || !staticShellWord(word) {
+	for _, literal := range literals {
+		if literal.start < last {
 			continue
 		}
-		fields, err := expand.Fields(nil, word)
-		if err != nil || len(fields) != 1 || strings.Contains(command[start:end], fields[0]) {
+		fields, err := expand.Fields(nil, literal.word)
+		if err != nil || len(fields) != 1 || strings.Contains(command[literal.start:literal.end], fields[0]) {
 			continue // Ordinary contiguous values are handled by the raw rules below.
 		}
 		next, ms := redactEng.RedactWithMatches([]byte(fields[0]))
@@ -56,9 +55,17 @@ func redactBashCommand(redactEng redact.Redactor, command string) ([]byte, []red
 		if err != nil {
 			continue
 		}
-		out.WriteString(command[last:start])
-		out.WriteString(quoted)
-		last = end
+		out.WriteString(command[last:literal.start])
+		if literal.doubleQuoted {
+			// Leave and reenter the surrounding quotes so adjacent expansions
+			// keep their original quoting.
+			out.WriteByte('"')
+			out.WriteString(quoted)
+			out.WriteByte('"')
+		} else {
+			out.WriteString(quoted)
+		}
+		last = literal.end
 		matches = append(matches, ms...)
 	}
 	if len(matches) == 0 {
@@ -67,6 +74,43 @@ func redactBashCommand(redactEng redact.Redactor, command string) ([]byte, []red
 	out.WriteString(command[last:])
 	result, rawMatches := redactEng.RedactWithMatches([]byte(out.String()))
 	return result, append(matches, rawMatches...)
+}
+
+type bashLiteral struct {
+	word         *syntax.Word
+	start, end   int
+	doubleQuoted bool
+}
+
+func collectBashLiterals(literals []bashLiteral, word *syntax.Word) []bashLiteral {
+	if word == nil {
+		return literals
+	}
+	if staticShellWord(word) {
+		return append(literals, bashLiteral{word: word, start: int(word.Pos().Offset()), end: int(word.End().Offset())})
+	}
+
+	// Decode literal sections of double-quoted arguments without evaluating
+	// the expansions next to them (for example "$HOME/file").
+	for _, part := range word.Parts {
+		quoted, ok := part.(*syntax.DblQuoted)
+		if !ok || quoted.Dollar {
+			continue
+		}
+		for _, segment := range quoted.Parts {
+			lit, ok := segment.(*syntax.Lit)
+			if !ok || !strings.Contains(lit.Value, "\\") {
+				continue
+			}
+			static := &syntax.Word{Parts: []syntax.WordPart{
+				&syntax.DblQuoted{Parts: []syntax.WordPart{lit}},
+			}}
+			literals = append(literals, bashLiteral{
+				word: static, start: int(lit.Pos().Offset()), end: int(lit.End().Offset()), doubleQuoted: true,
+			})
+		}
+	}
+	return literals
 }
 
 // Only evaluate literal quoting. Expansions, substitutions and glob patterns

@@ -892,6 +892,11 @@ func (s *Server) setupHandlers() {
 				}
 				resp.ContentLength = -1
 				resp.Header.Del("Content-Length")
+				// For plain HTTP/1.1, goproxy uses this header to flush each write.
+				// CONNECT responses already use chunked framing for rewritten bodies.
+				if req := ctx.Req; req.URL.Scheme == "http" && req.ProtoMajor == 1 && req.ProtoMinor >= 1 {
+					resp.Header.Set("Transfer-Encoding", "chunked")
+				}
 				return resp
 			}
 

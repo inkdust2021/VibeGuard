@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/inkdust2021/vibeguard/internal/redact"
+	"github.com/inkdust2021/vibeguard/internal/restore"
 	"github.com/inkdust2021/vibeguard/internal/session"
 )
 
@@ -166,5 +167,46 @@ func TestRedactBashHistoryUsesDecodedLiteralArguments(t *testing.T) {
 				t.Fatalf("tool history = %s", out)
 			}
 		})
+	}
+}
+
+func TestRedactBashHistoryUsesDecodedANSIQuotedArguments(t *testing.T) {
+	const canary = "VG-SYNTHETIC O'Brien.txt"
+	const command = `printf '%s' $'VG-SYNTHETIC O\'Brien.txt'`
+	sess := session.NewManager(time.Hour, 100)
+	t.Cleanup(sess.Close)
+	eng := redact.NewEngine(sess, "__VG_")
+	eng.AddKeyword(canary, "PRIVATE")
+	out, matches := redactBashCommand(eng, command)
+	if len(matches) != 1 || matches[0].Original != canary || strings.Contains(string(out), "Brien.txt") {
+		t.Fatalf("ANSI-quoted literal was not redacted: %q, %+v", out, matches)
+	}
+}
+
+func TestRedactBashHistoryKeepsExpansionsBesideRestoredLiteral(t *testing.T) {
+	const canary = `VG-SYNTHETIC a"b\c.txt`
+	const placeholder = "__VG_PRIVATE_02468ace1234__"
+	sess := session.NewManager(time.Hour, 100)
+	t.Cleanup(sess.Close)
+	sess.Register(placeholder, canary)
+	eng := redact.NewEngine(sess, "__VG_")
+	eng.AddKeyword(canary, "PRIVATE")
+	const source = `printf '%s' "$HOME/` + placeholder + `/${suffix}"`
+	payload, err := json.Marshal(map[string]string{"command": source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := restore.NewEngine(sess, "__VG_").RestoreToolArguments(string(payload), "Bash")
+	var args map[string]string
+	if err := json.Unmarshal([]byte(out), &args); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(args["command"], placeholder) {
+		t.Fatal("literal was not restored")
+	}
+	wire, matches := redactBashCommand(eng, args["command"])
+	if len(matches) != 1 || matches[0].Original != canary || strings.Contains(string(wire), "VG-SYNTHETIC") ||
+		!strings.Contains(string(wire), "$HOME") || !strings.Contains(string(wire), "${suffix}") {
+		t.Fatalf("escaped literal or expansion was corrupted: %q, %+v", wire, matches)
 	}
 }

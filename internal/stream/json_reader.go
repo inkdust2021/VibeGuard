@@ -11,7 +11,7 @@ import (
 // JSONRestoringReader restores complete JSON values from a chunked HTTP body.
 // It preserves separators between values and limits buffering to one document.
 type JSONRestoringReader struct {
-	upstream    io.ReadCloser
+	upstream    jsonBodySource
 	restorer    *restore.Engine
 	maxBytes    int64
 	input       bytes.Buffer
@@ -23,8 +23,8 @@ type JSONRestoringReader struct {
 }
 
 func NewJSONRestoringReader(upstream io.ReadCloser, restorer *restore.Engine, maxBytes int64, recordSeparated bool) *JSONRestoringReader {
-	r := &JSONRestoringReader{upstream: upstream, restorer: restorer, maxBytes: maxBytes}
-	source := io.TeeReader(upstream, &r.input)
+	r := &JSONRestoringReader{upstream: jsonBodySource{ReadCloser: upstream}, restorer: restorer, maxBytes: maxBytes}
+	source := io.TeeReader(&r.upstream, &r.input)
 	if recordSeparated {
 		source = jsonSequenceSource{source: source}
 	}
@@ -50,7 +50,7 @@ func (r *JSONRestoringReader) Read(p []byte) (int, error) {
 	size := r.decoder.InputOffset() - r.offset
 	if err != nil || size > r.maxBytes {
 		// Preserve already-read bytes when a document is incomplete, invalid or oversized.
-		r.passthrough = io.MultiReader(&r.input, r.upstream)
+		r.passthrough = io.MultiReader(&r.input, &r.upstream)
 		return r.passthrough.Read(p)
 	}
 	r.offset += size
@@ -62,6 +62,22 @@ func (r *JSONRestoringReader) Read(p []byte) (int, error) {
 
 func (r *JSONRestoringReader) Close() error {
 	return r.upstream.Close()
+}
+
+// The decoder may consume bytes returned alongside an error without exposing
+// that error. Replay it after buffered bytes have been delivered.
+type jsonBodySource struct {
+	io.ReadCloser
+	err error
+}
+
+func (s *jsonBodySource) Read(p []byte) (int, error) {
+	if s.err != nil {
+		return 0, s.err
+	}
+	n, err := s.ReadCloser.Read(p)
+	s.err = err
+	return n, err
 }
 
 // JSON text sequences prefix each document with an ASCII record separator.

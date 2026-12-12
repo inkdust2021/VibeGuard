@@ -21,7 +21,8 @@ type SSERestoringReader struct {
 	outBuf   bytes.Buffer // restored bytes ready for downstream
 	readBuf  []byte       // reusable upstream read buffer
 	readErr  error        // returned once buffered output has been read
-	skipLF   bool         // the previous event ended on a CR at the read boundary
+	framing  sseEventFraming
+	skipLF   bool // the previous event ended on a CR at the read boundary
 
 	// pendingDelta stores the most recent delta event. On stream end, we flush the tail into it
 	// to avoid losing buffered placeholder prefixes (e.g. the stream ends with "__V").
@@ -47,6 +48,9 @@ func NewSSERestoringReader(upstream io.ReadCloser, restorer *restore.Engine) *SS
 
 // Read implements io.Reader
 func (r *SSERestoringReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	for {
 		// If we have restored bytes ready, return them
 		if r.outBuf.Len() > 0 {
@@ -71,13 +75,14 @@ func (r *SSERestoringReader) Read(p []byte) (int, error) {
 		// Process complete SSE events, including mixed line endings.
 		for {
 			data := r.buf.Bytes()
-			idx, sepLen := findSSEEventDelimiter(data)
+			idx, sepLen := r.framing.delimiter(data)
 			if idx == -1 {
 				break // No complete event yet
 			}
 
 			// Extract complete event (including delimiter)
 			event := r.buf.Next(idx + sepLen)
+			r.framing = sseEventFraming{}
 			r.skipLF = r.buf.Len() == 0 && event[len(event)-1] == '\r'
 			r.handleEvent(event)
 		}
@@ -263,19 +268,33 @@ func suffixPrefixLen(data, prefix []byte) int {
 	return 0
 }
 
-func findSSEEventDelimiter(data []byte) (idx, sepLen int) {
-	previousBreak := -1
-	for start := 0; start < len(data); {
-		lineEnd, width := sseLineEnding(data[start:])
-		if lineEnd < 0 {
+// sseEventFraming remembers how much of a partial event has been scanned.
+type sseEventFraming struct {
+	scanned   int
+	lineStart int
+	lastBreak int
+}
+
+func (f *sseEventFraming) delimiter(data []byte) (idx, sepLen int) {
+	// A CR at the previous read boundary may have started a CRLF within a line.
+	if f.scanned > 0 && f.scanned == f.lineStart && f.scanned < len(data) &&
+		data[f.scanned-1] == '\r' && data[f.scanned] == '\n' {
+		f.scanned++
+		f.lineStart++
+	}
+	for f.scanned < len(data) {
+		index, width := sseLineEnding(data[f.scanned:])
+		if index < 0 {
+			f.scanned = len(data)
 			break
 		}
-		end := start + lineEnd + width
-		if lineEnd == 0 && previousBreak >= 0 {
-			return previousBreak, end - previousBreak
+		lineEnd := f.scanned + index
+		f.scanned = lineEnd + width
+		if lineEnd == f.lineStart && f.lineStart > 0 {
+			return f.lastBreak, f.scanned - f.lastBreak
 		}
-		previousBreak = start + lineEnd
-		start = end
+		f.lastBreak = lineEnd
+		f.lineStart = f.scanned
 	}
 	return -1, 0
 }
