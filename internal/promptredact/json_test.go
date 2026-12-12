@@ -210,3 +210,30 @@ func TestRedactBashHistoryKeepsExpansionsBesideRestoredLiteral(t *testing.T) {
 		t.Fatalf("escaped literal or expansion was corrupted: %q, %+v", wire, matches)
 	}
 }
+
+func TestRedactBashHistoryKeepsLeadingEscapeWithItsLiteral(t *testing.T) {
+	const canary = `"fixture.txt`
+	const placeholder = "__VG_PRIVATE_02468ace1234__"
+	sess := session.NewManager(time.Hour, 100)
+	t.Cleanup(sess.Close)
+	sess.Register(placeholder, canary)
+	eng := redact.NewEngine(sess, "__VG_")
+	eng.AddKeyword(canary, "PRIVATE")
+	const source = `printf '%s' "` + placeholder + `"`
+	restorer := restore.NewEngine(sess, "__VG_")
+	payload, err := json.Marshal(map[string]string{"command": source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := restorer.RestoreToolArguments(string(payload), "Bash")
+	var args map[string]string
+	if err := json.Unmarshal([]byte(first), &args); err != nil {
+		t.Fatal(err)
+	}
+
+	redacted, matches := redactBashCommand(eng, args["command"])
+	if len(matches) != 1 || strings.Contains(string(redacted), "fixture.txt") ||
+		strings.Contains(string(redacted), "\\"+matches[0].Placeholder) {
+		t.Fatalf("escaped filename was not replaced as a whole: %q, %+v", redacted, matches)
+	}
+}

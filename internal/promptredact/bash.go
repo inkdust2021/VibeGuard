@@ -44,8 +44,14 @@ func redactBashCommand(redactEng redact.Redactor, command string) ([]byte, []red
 			continue
 		}
 		fields, err := expand.Fields(nil, literal.word)
-		if err != nil || len(fields) != 1 || strings.Contains(command[literal.start:literal.end], fields[0]) {
-			continue // Ordinary contiguous values are handled by the raw rules below.
+		if err != nil || len(fields) != 1 {
+			continue
+		}
+		raw := command[literal.start:literal.end]
+		// If the word contains escapes, a raw match can leave an escape
+		// in front of the placeholder (for example a leading escaped quote).
+		if !strings.Contains(raw, "\\") && strings.Contains(raw, fields[0]) {
+			continue
 		}
 		next, ms := redactEng.RedactWithMatches([]byte(fields[0]))
 		if len(ms) == 0 {
