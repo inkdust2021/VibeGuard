@@ -69,7 +69,7 @@ func (c *TransformConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
-	return c.readState.ReadFrom(c.conn, p)
+	return c.readState.read(c.conn, p)
 }
 
 func (c *TransformConn) Write(p []byte) (int, error) {
@@ -114,7 +114,7 @@ func newFrameTransformer(maskOutput bool, transform readTransformFn) *frameTrans
 	}
 }
 
-func (t *frameTransformer) ReadFrom(src io.Reader, p []byte) (int, error) {
+func (t *frameTransformer) read(src io.Reader, p []byte) (int, error) {
 	for {
 		if t.outBuf.Len() > 0 {
 			return t.outBuf.Read(p)
