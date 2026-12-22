@@ -111,3 +111,6 @@ regex CRYPTO (?:^|[^a-zA-Z0-9])([13][a-km-zA-HJ-NP-Z1-9]{25,34}|bc1[ac-hj-np-z02
 # Ethereum address
 regex CRYPTO (?i)(?:^|[^0-9a-f])(0x[0-9a-f]{40})(?:$|[^0-9a-f])
 
+# Nano (XNO) address (nano_ or legacy xrb_ prefix, 60 base32 characters)
+regex CRYPTO (?:^|[^a-zA-Z0-9])((?:nano|xrb)_[13][13-9a-km-uw-z]{59})(?:$|[^a-zA-Z0-9])
+
