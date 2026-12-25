@@ -2,6 +2,7 @@ package defaultrules_test
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 
 	"github.com/inkdust2021/vibeguard/internal/defaultrules"
@@ -26,6 +27,7 @@ func TestDefaultRulesCryptoNano(t *testing.T) {
 		{"too short", genesis[:len(genesis)-1], ""},
 		{"letter v is not in the alphabet", genesis[:len(genesis)-1] + "v", ""},
 		{"glued to a word", "x" + genesis, ""},
+		{"too long", genesis + "1", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -45,6 +47,19 @@ func TestDefaultRulesCryptoNano(t *testing.T) {
 				t.Fatalf("CRYPTO matches = %q, want [%q]", got, tc.want)
 			}
 		})
+	}
+
+	for _, sep := range []string{",", " ", "\n", ", "} {
+		text := genesis + sep + burn
+		var got []string
+		for _, m := range rec.Recognize([]byte(text)) {
+			if m.Category == "CRYPTO" {
+				got = append(got, text[m.Start:m.End])
+			}
+		}
+		if !slices.Equal(got, []string{genesis, burn}) {
+			t.Errorf("separator %q: got %q, want both addresses", sep, got)
+		}
 	}
 
 	// The existing Bitcoin and Ethereum rules still match.
